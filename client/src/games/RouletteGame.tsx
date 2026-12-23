@@ -71,7 +71,9 @@ export function RouletteGame({
     const st = animStateRef.current;
     if (snapshot.phase === 'spinning' && snapshot.resultNumber !== null && st.lastRoundId !== snapshot.roundId) {
       st.lastRoundId = snapshot.roundId;
-      st.spinStartTime = Date.now();
+      const dur = snapshot.phaseDurationMs || 6200;
+      const alreadyElapsed = Math.max(0, dur - Math.max(0, snapshot.phaseEndsAt - Date.now()));
+      st.spinStartTime = Date.now() - alreadyElapsed;
       const idx = WHEEL_ORDER.indexOf(snapshot.resultNumber);
       const slice = (Math.PI * 2) / 37;
       // Rotate wheel + ball so that pocket center meets ball precisely at angle -PI/2 (top pointer)

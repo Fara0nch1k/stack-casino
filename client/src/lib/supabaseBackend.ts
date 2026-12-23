@@ -18,6 +18,7 @@ import type {
   KenoRisk,
   MinesState,
   OnlinePlayer,
+  PlinkoDropResult,
   PlinkoRisk,
   PlinkoRows,
   PublicUser,
@@ -33,6 +34,7 @@ import type {
 } from '../types';
 import {
   bjHandTotal,
+  cardRankVal,
   CLIENT_CASES,
   evalRouletteBet,
   fastHash,
@@ -45,7 +47,6 @@ import {
   minesMult,
   randHex,
   randomCard,
-  cardRankVal,
   rollCaseResult,
   rollDiceResult,
   rollKenoResult,
@@ -73,7 +74,7 @@ let client: SupabaseClient | null = null;
 function sb(): SupabaseClient {
   if (!client) {
     client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      realtime: { params: { eventsPerSecond: 10 } },
+      realtime: { params: { eventsPerSecond: 15 } },
     });
   }
   return client;
@@ -86,12 +87,34 @@ function pickColor(seed: string): string {
   return AVATAR_COLORS[h % AVATAR_COLORS.length];
 }
 
-// Local session cache
+// ---------- Local RAM Session & State Caches (0ms reads) ----------
 let currentUserId: string | null = null;
 let currentUserCache: PublicUser | null = null;
 let currentGame: GameId = 'lobby';
 
-// Active single-player sessions
+const DEFAULT_ECONOMY: EconomySettings = {
+  startingBalance: 10000,
+  dailyBonusAmount: 2500,
+  dailyBonusHours: 12,
+  brokeReloadAmount: 1000,
+};
+let economyCache: EconomySettings | null = null;
+let economyFetchedAt = 0;
+
+let tournamentsCache: TournamentView[] = [];
+let tournamentsLoaded = false;
+let duelsCache: DuelRoom[] = [];
+
+// Round bets cached purely in RAM (updated via Realtime + on entering game / round rollover)
+let crashRoundLoaded = -1;
+let crashBetsCache: CrashPlayerBet[] = [];
+let lastCrashPhaseKey = '';
+
+let rouletteRoundLoaded = -1;
+let rouletteBetsCache: RouletteBetEntry[] = [];
+let lastRoulettePhaseKey = '';
+
+// Active single-player sessions (0ms state transitions)
 let minesMem: {
   gameId: string; bet: number; minesCount: number; minePositions: number[];
   revealed: number[]; status: 'playing' | 'won' | 'lost'; payout: number; seed: string; hash: string;
@@ -112,60 +135,481 @@ let hiloMem: {
   status: 'playing' | 'won' | 'lost'; payout: number; seed: string; hash: string;
 } | null = null;
 
-// Serialized background queue for rapid Plinko waterfall drops
-let plinkoCommitChain: Promise<void> = Promise.resolve();
-let pendingPlinkoReserve = 0;
-
-export function plinkoDropInstant(bet: number, rows: PlinkoRows, risk: PlinkoRisk) {
-  if (!currentUserId || !currentUserCache) throw new Error('Требуется вход');
-  if (currentUserCache.isBanned) throw new Error('Аккаунт заблокирован');
-  const amt = Math.round(bet);
-  if (amt < 10 || amt > currentUserCache.balance - pendingPlinkoReserve) {
-    throw new Error('Недостаточно фишек');
-  }
-  const uSnap = { ...currentUserCache };
-  const result = rollPlinkoResult(uSnap, amt, rows, risk);
-  pendingPlinkoReserve += amt;
-  broadcastEvent('plinko:drop', result);
-
-  const commit = new Promise<PublicUser>((resolve, reject) => {
-    plinkoCommitChain = plinkoCommitChain
-      .then(async () => {
-        try {
-          await debit(uSnap.id, amt);
-          const uAfter = await settleBet({
-            user: uSnap,
-            game: 'plinko',
-            bet: result.bet,
-            payout: result.payout,
-            multiplier: result.multiplier,
-            meta: `${rows}р • ${risk}`,
-            creditPayout: true,
-            seed: result.serverSeed,
-            hash: result.serverSeedHash,
-            roundRef: result.id,
-          });
-          resolve(uAfter);
-        } catch (err) {
-          reject(err);
-        } finally {
-          pendingPlinkoReserve = Math.max(0, pendingPlinkoReserve - amt);
-        }
-      })
-      .catch(() => {
-        pendingPlinkoReserve = Math.max(0, pendingPlinkoReserve - amt);
-      });
-  });
-
-  return { result, commit };
-}
-
-// Track settled rounds so we never double-pay on client ticks
 const settledCrashRounds = new Set<number>();
 const settledRouletteRounds = new Set<number>();
+const cashedCrashBetIds = new Set<string>();
 
-// ---------- Mappers ----------
-async function mapUserRow(row: Record<string, unknown>): Promise<PublicUser> {
+export function getCachedUser(): PublicUser | null {
+  return currentUserCache ? { ...currentUserCache } : null;
+}
+
+// ---------- Batched Write Queue (0ms UI + 1-RTT coalesced DB persistence) ----------
+interface BetRowPayload {
+  id: string;
+  user_id: string;
+  display_name: string;
+  avatar_color: string;
+  game: GameId;
+  bet: number;
+  payout: number;
+  multiplier: number;
+  meta: string | null;
+  created_at: number;
+}
+
+interface FairRowPayload {
+  id: string;
+  game: GameId;
+  round_ref: string;
+  server_seed_hash: string;
+  server_seed: string;
+  client_seed: string;
+  nonce: number;
+  outcome: string;
+  created_at: number;
+}
+
+interface PendingMainDelta {
+  balanceDelta: number;
+  wagered: number;
+  won: number;
+  gamesPlayed: number;
+  biggestWin: number;
+  biggestMult: number;
+  hasStats: boolean;
+}
+
+interface PendingTournamentDelta {
+  tournamentId: string;
+  balance: number;
+  wagered: number;
+  won: number;
+  gamesPlayed: number;
+  biggestWin: number;
+}
+
+let pendingMain: PendingMainDelta = {
+  balanceDelta: 0,
+  wagered: 0,
+  won: 0,
+  gamesPlayed: 0,
+  biggestWin: 0,
+  biggestMult: 0,
+  hasStats: false,
+};
+const pendingTourns = new Map<string, PendingTournamentDelta>();
+let pendingBetRows: BetRowPayload[] = [];
+let pendingFairRows: FairRowPayload[] = [];
+
+let flushTimer: number | null = null;
+let flushChain: Promise<void> = Promise.resolve();
+let inFlightFlushes = 0;
+let lastFlushedAt = 0;
+let lifecycleListenersBound = false;
+
+function hasPendingWork(): boolean {
+  return (
+    pendingMain.balanceDelta !== 0 ||
+    pendingMain.hasStats ||
+    pendingTourns.size > 0 ||
+    pendingBetRows.length > 0 ||
+    pendingFairRows.length > 0
+  );
+}
+
+function isWriteBusy(): boolean {
+  return inFlightFlushes > 0 || hasPendingWork() || Date.now() - lastFlushedAt < 1200;
+}
+
+function scheduleFlush(delayMs = 35): void {
+  if (flushTimer !== null) return;
+  flushTimer = window.setTimeout(() => {
+    flushTimer = null;
+    void flushPendingWrites();
+  }, delayMs);
+}
+
+export function flushPendingWrites(): Promise<void> {
+  if (flushTimer !== null) {
+    window.clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (!hasPendingWork() || !currentUserId) {
+    return flushChain;
+  }
+  const userId = currentUserId;
+  const mainSnap = { ...pendingMain };
+  pendingMain = {
+    balanceDelta: 0,
+    wagered: currentUserCache?.wagered ?? 0,
+    won: currentUserCache?.won ?? 0,
+    gamesPlayed: currentUserCache?.gamesPlayed ?? 0,
+    biggestWin: currentUserCache?.biggestWin ?? 0,
+    biggestMult: currentUserCache?.biggestMult ?? 0,
+    hasStats: false,
+  };
+  const tournSnaps = [...pendingTourns.values()];
+  pendingTourns.clear();
+  const betRows = pendingBetRows;
+  pendingBetRows = [];
+  const fairRows = pendingFairRows;
+  pendingFairRows = [];
+
+  inFlightFlushes += 1;
+  const run = async () => {
+    try {
+      const ops: Array<PromiseLike<unknown>> = [];
+      let balanceRpcIdx = -1;
+
+      if (mainSnap.balanceDelta !== 0) {
+        balanceRpcIdx = ops.length;
+        ops.push(
+          sb().rpc('adjust_main_balance', {
+            p_user_id: userId,
+            p_delta: Math.round(mainSnap.balanceDelta),
+          })
+        );
+      }
+
+      if (mainSnap.hasStats) {
+        ops.push(
+          sb()
+            .from('users')
+            .update({
+              wagered: Math.round(mainSnap.wagered),
+              won: Math.round(mainSnap.won),
+              games_played: Math.round(mainSnap.gamesPlayed),
+              biggest_win: Math.round(mainSnap.biggestWin),
+              biggest_mult: Math.round(mainSnap.biggestMult * 100) / 100,
+              last_seen_at: Date.now(),
+            })
+            .eq('id', userId)
+        );
+      }
+
+      for (const td of tournSnaps) {
+        ops.push(
+          sb()
+            .from('tournament_participants')
+            .update({
+              balance: Math.round(td.balance),
+              wagered: Math.round(td.wagered),
+              won: Math.round(td.won),
+              games_played: Math.round(td.gamesPlayed),
+              biggest_win: Math.round(td.biggestWin),
+            })
+            .eq('tournament_id', td.tournamentId)
+            .eq('user_id', userId)
+        );
+      }
+
+      if (betRows.length > 0) {
+        ops.push(sb().from('bets').insert(betRows));
+      }
+      if (fairRows.length > 0) {
+        ops.push(sb().from('fair_logs').insert(fairRows));
+      }
+
+      const results = await Promise.all(ops);
+      lastFlushedAt = Date.now();
+
+      // Reconcile server balance if no new client clicks queued while in-flight
+      // (picks up concurrent admin grants / duel payouts atomically)
+      if (balanceRpcIdx >= 0 && !hasPendingWork() && inFlightFlushes === 1 && currentUserCache) {
+        const rpcRes = results[balanceRpcIdx] as { data?: unknown; error?: unknown };
+        if (!rpcRes?.error && rpcRes?.data !== null && rpcRes?.data !== undefined) {
+          const dbMain = Number(rpcRes.data);
+          if (Number.isFinite(dbMain) && dbMain !== currentUserCache.mainBalance) {
+            currentUserCache = {
+              ...currentUserCache,
+              mainBalance: dbMain,
+              balance: currentUserCache.activeTournamentId ? currentUserCache.balance : dbMain,
+            };
+            localEmit('user:update', { ...currentUserCache });
+          }
+        }
+      }
+    } catch {
+      // Transient mobile error: re-queue balanceDelta + rows for retry
+      pendingMain.balanceDelta += mainSnap.balanceDelta;
+      if (mainSnap.hasStats) {
+        pendingMain.hasStats = true;
+        pendingMain.wagered = Math.max(pendingMain.wagered, mainSnap.wagered);
+        pendingMain.won = Math.max(pendingMain.won, mainSnap.won);
+        pendingMain.gamesPlayed = Math.max(pendingMain.gamesPlayed, mainSnap.gamesPlayed);
+        pendingMain.biggestWin = Math.max(pendingMain.biggestWin, mainSnap.biggestWin);
+        pendingMain.biggestMult = Math.max(pendingMain.biggestMult, mainSnap.biggestMult);
+      }
+      for (const td of tournSnaps) {
+        if (!pendingTourns.has(td.tournamentId)) pendingTourns.set(td.tournamentId, td);
+      }
+      pendingBetRows = [...betRows, ...pendingBetRows];
+      pendingFairRows = [...fairRows, ...pendingFairRows];
+      window.setTimeout(() => scheduleFlush(100), 1500);
+    } finally {
+      inFlightFlushes = Math.max(0, inFlightFlushes - 1);
+    }
+  };
+
+  flushChain = flushChain.then(run, run);
+  return flushChain;
+}
+
+function bindLifecycleFlush() {
+  if (lifecycleListenersBound || typeof window === 'undefined') return;
+  lifecycleListenersBound = true;
+  const onLeave = () => {
+    if (hasPendingWork()) void flushPendingWrites();
+  };
+  window.addEventListener('pagehide', onLeave);
+  window.addEventListener('beforeunload', onLeave);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') onLeave();
+  });
+}
+
+function requireActiveUser(): PublicUser {
+  if (!currentUserId || !currentUserCache) throw new Error('Требуется вход');
+  if (currentUserCache.isBanned) throw new Error('Аккаунт заблокирован');
+  return currentUserCache;
+}
+
+function getActiveRunningTournament(tid: string | null): TournamentView | null {
+  if (!tid) return null;
+  return tournamentsCache.find((t) => t.id === tid && t.status === 'running') ?? null;
+}
+
+function applyOptimisticDebit(bet: number, wallet: 'active' | 'main' = 'active'): PublicUser {
+  const u = requireActiveUser();
+  const amt = Math.round(bet);
+  if (amt <= 0) throw new Error('Неверная ставка');
+
+  const activeT = wallet !== 'main' ? getActiveRunningTournament(u.activeTournamentId) : null;
+  if (activeT) {
+    if (amt > u.balance) throw new Error('Недостаточно фишек');
+    const nextTBal = u.balance - amt;
+    const part = activeT.participants.find((p) => p.userId === u.id);
+    const nextWagered = (part?.wagered ?? 0) + amt;
+    const nextWon = part?.won ?? 0;
+    const nextGames = part?.gamesPlayed ?? 0;
+    const nextBig = part?.biggestWin ?? 0;
+    if (part) {
+      part.balance = nextTBal;
+      part.profit = nextTBal - activeT.startBank;
+      part.wagered = nextWagered;
+    }
+    pendingTourns.set(activeT.id, {
+      tournamentId: activeT.id,
+      balance: nextTBal,
+      wagered: nextWagered,
+      won: nextWon,
+      gamesPlayed: nextGames,
+      biggestWin: nextBig,
+    });
+    currentUserCache = { ...u, balance: nextTBal, tournamentBalance: nextTBal };
+    localEmit('tournaments:update', [...tournamentsCache]);
+  } else {
+    if (amt > u.mainBalance) {
+      throw new Error(wallet === 'main' ? 'Недостаточно фишек на основном балансе' : 'Недостаточно фишек');
+    }
+    const nextMain = u.mainBalance - amt;
+    const nextWagered = u.wagered + amt;
+    currentUserCache = {
+      ...u,
+      mainBalance: nextMain,
+      balance: u.activeTournamentId ? u.balance : nextMain,
+      wagered: nextWagered,
+    };
+    pendingMain.balanceDelta -= amt;
+    pendingMain.wagered = nextWagered;
+    pendingMain.won = currentUserCache.won;
+    pendingMain.gamesPlayed = currentUserCache.gamesPlayed;
+    pendingMain.biggestWin = currentUserCache.biggestWin;
+    pendingMain.biggestMult = currentUserCache.biggestMult;
+    pendingMain.hasStats = true;
+  }
+  scheduleFlush();
+  return { ...currentUserCache };
+}
+
+function applyOptimisticSettle(params: {
+  game: GameId;
+  bet: number;
+  payout: number;
+  multiplier: number;
+  meta?: string;
+  creditPayout?: boolean;
+  wallet?: 'active' | 'main';
+  seed?: string;
+  hash?: string;
+  roundRef?: string;
+  outcome?: string;
+}): PublicUser {
+  const u = requireActiveUser();
+  const betAmt = Math.round(params.bet);
+  const payAmt = Math.round(Math.max(0, params.payout));
+  const credit = params.creditPayout ? payAmt : 0;
+  const mult = Math.round(params.multiplier * 100) / 100;
+  const net = payAmt - betAmt;
+  const now = Date.now();
+  const activeT = params.wallet !== 'main' ? getActiveRunningTournament(u.activeTournamentId) : null;
+
+  if (activeT) {
+    const nextTBal = u.balance + credit;
+    const part = activeT.participants.find((p) => p.userId === u.id);
+    const nextWon = (part?.won ?? 0) + payAmt;
+    const nextGames = (part?.gamesPlayed ?? 0) + 1;
+    const nextBig = Math.max(part?.biggestWin ?? 0, Math.max(0, net));
+    const nextWagered = part?.wagered ?? 0;
+    if (part) {
+      part.balance = nextTBal;
+      part.profit = nextTBal - activeT.startBank;
+      part.won = nextWon;
+      part.gamesPlayed = nextGames;
+      part.biggestWin = nextBig;
+    }
+    pendingTourns.set(activeT.id, {
+      tournamentId: activeT.id,
+      balance: nextTBal,
+      wagered: nextWagered,
+      won: nextWon,
+      gamesPlayed: nextGames,
+      biggestWin: nextBig,
+    });
+    currentUserCache = { ...u, balance: nextTBal, tournamentBalance: nextTBal };
+    localEmit('tournaments:update', [...tournamentsCache]);
+  } else {
+    const nextMain = u.mainBalance + credit;
+    const nextWon = u.won + payAmt;
+    const nextGames = u.gamesPlayed + 1;
+    const nextBig = Math.max(u.biggestWin, Math.max(0, net));
+    const nextBigMult = payAmt > 0 ? Math.max(u.biggestMult, mult) : u.biggestMult;
+    currentUserCache = {
+      ...u,
+      mainBalance: nextMain,
+      balance: u.activeTournamentId ? u.balance : nextMain,
+      won: nextWon,
+      gamesPlayed: nextGames,
+      biggestWin: nextBig,
+      biggestMult: nextBigMult,
+      lastSeenAt: now,
+    };
+    pendingMain.balanceDelta += credit;
+    pendingMain.wagered = currentUserCache.wagered;
+    pendingMain.won = nextWon;
+    pendingMain.gamesPlayed = nextGames;
+    pendingMain.biggestWin = nextBig;
+    pendingMain.biggestMult = nextBigMult;
+    pendingMain.hasStats = true;
+  }
+
+  const taggedMeta = activeT ? `[Турнир] ${params.meta ?? ''}`.trim() : params.meta ?? null;
+  const feedId = uid('b');
+  pendingBetRows.push({
+    id: feedId,
+    user_id: currentUserCache.id,
+    display_name: currentUserCache.displayName,
+    avatar_color: currentUserCache.avatarColor,
+    game: params.game,
+    bet: betAmt,
+    payout: payAmt,
+    multiplier: mult,
+    meta: taggedMeta,
+    created_at: now,
+  });
+
+  if (params.seed && params.hash) {
+    pendingFairRows.push({
+      id: uid('f'),
+      game: params.game,
+      round_ref: params.roundRef ?? feedId,
+      server_seed_hash: params.hash,
+      server_seed: params.seed,
+      client_seed: `${params.game}:${currentUserCache.id}`,
+      nonce: betAmt,
+      outcome: params.outcome ?? `${mult}x`,
+      created_at: now,
+    });
+  }
+
+  const feedItem: FeedItem = {
+    id: feedId,
+    userId: currentUserCache.id,
+    displayName: currentUserCache.displayName,
+    avatarColor: currentUserCache.avatarColor,
+    game: params.game,
+    bet: betAmt,
+    payout: payAmt,
+    multiplier: mult,
+    isBig: payAmt >= betAmt * 5 || net >= 2500,
+    meta: taggedMeta ?? undefined,
+    createdAt: now,
+  };
+  localEmit('feed:item', feedItem);
+  if (feedItem.isBig) {
+    broadcastEvent('toast:bigwin', feedItem);
+  }
+  scheduleFlush();
+  return { ...currentUserCache };
+}
+
+function applyOptimisticRound<T>(params: {
+  bet: number;
+  game: GameId;
+  roll: () => { result: T; payout: number; multiplier: number; meta?: string; seed?: string; hash?: string; roundRef?: string; outcome?: string };
+}): { result: T; user: PublicUser } {
+  applyOptimisticDebit(params.bet);
+  const r = params.roll();
+  const user = applyOptimisticSettle({
+    game: params.game,
+    bet: params.bet,
+    payout: r.payout,
+    multiplier: r.multiplier,
+    meta: r.meta,
+    creditPayout: true,
+    seed: r.seed,
+    hash: r.hash,
+    roundRef: r.roundRef,
+    outcome: r.outcome,
+  });
+  return { result: r.result, user };
+}
+
+// ---------- Instant Plinko Drop (synchronous 0ms waterfall!) ----------
+export function plinkoDropInstant(bet: number, rows: PlinkoRows, risk: PlinkoRisk): {
+  result: PlinkoDropResult;
+  user: PublicUser;
+  balanceAfterDebit: number;
+  commit: Promise<PublicUser>;
+} {
+  const u = requireActiveUser();
+  const amt = Math.round(bet);
+  if (amt < 10 || amt > u.balance) {
+    throw new Error('Недостаточно фишек');
+  }
+  const balanceAfterDebit = u.balance - amt;
+  const { result, user } = applyOptimisticRound({
+    bet: amt,
+    game: 'plinko',
+    roll: () => {
+      const res = rollPlinkoResult(u, amt, rows, risk);
+      return {
+        result: res,
+        payout: res.payout,
+        multiplier: res.multiplier,
+        meta: `${rows}р • ${risk}`,
+        seed: res.serverSeed,
+        hash: res.serverSeedHash,
+        roundRef: res.id,
+      };
+    },
+  });
+  broadcastEvent('plinko:drop', result);
+  return { result, user, balanceAfterDebit, commit: Promise.resolve(user) };
+}
+
+// ---------- Mappers (Zero extra HTTP queries when tournamentsCache is warm!) ----------
+function mapUserRowSync(row: Record<string, unknown>): PublicUser {
   const id = String(row.id);
   const tgId = row.tg_id ? String(row.tg_id) : null;
   const mainBalance = Number(row.balance);
@@ -173,23 +617,10 @@ async function mapUserRow(row: Record<string, unknown>): Promise<PublicUser> {
   let tBal: number | null = null;
 
   if (activeTid) {
-    const { data: tRow } = await sb()
-      .from('tournaments')
-      .select('status')
-      .eq('id', activeTid)
-      .maybeSingle();
-    if (tRow && tRow.status === 'running') {
-      const { data: tp } = await sb()
-        .from('tournament_participants')
-        .select('balance')
-        .eq('tournament_id', activeTid)
-        .eq('user_id', id)
-        .maybeSingle();
-      if (tp) tBal = Number(tp.balance);
-      else activeTid = null;
-    } else {
-      activeTid = null;
-    }
+    const t = tournamentsCache.find((x) => x.id === activeTid && x.status === 'running');
+    const tp = t?.participants.find((p) => p.userId === id);
+    if (t && tp) tBal = tp.balance;
+    else activeTid = null;
   }
 
   return {
@@ -214,6 +645,14 @@ async function mapUserRow(row: Record<string, unknown>): Promise<PublicUser> {
     isMuted: Boolean(row.is_muted),
     isAdmin: Boolean(tgId && ADMIN_TG_IDS.has(tgId)),
   };
+}
+
+async function mapUserRow(row: Record<string, unknown>): Promise<PublicUser> {
+  const activeTidRaw = row.active_tournament_id ? String(row.active_tournament_id) : null;
+  if (activeTidRaw && !tournamentsLoaded) {
+    await fetchTournaments();
+  }
+  return mapUserRowSync(row);
 }
 
 function mapFeedRow(r: Record<string, unknown>): FeedItem {
@@ -277,17 +716,22 @@ async function fetchUser(id: string): Promise<PublicUser> {
   return u;
 }
 
-async function fetchEconomy(): Promise<EconomySettings> {
+async function fetchEconomy(force = false): Promise<EconomySettings> {
+  if (!force && economyCache && Date.now() - economyFetchedAt < 60000) {
+    return economyCache;
+  }
   const { data } = await sb().from('economy_settings').select('*').eq('id', 1).maybeSingle();
-  return {
-    startingBalance: Number(data?.starting_balance ?? 10000),
-    dailyBonusAmount: Number(data?.daily_bonus_amount ?? 2500),
-    dailyBonusHours: Number(data?.daily_bonus_hours ?? 12),
-    brokeReloadAmount: Number(data?.broke_reload_amount ?? 1000),
+  economyCache = {
+    startingBalance: Number(data?.starting_balance ?? DEFAULT_ECONOMY.startingBalance),
+    dailyBonusAmount: Number(data?.daily_bonus_amount ?? DEFAULT_ECONOMY.dailyBonusAmount),
+    dailyBonusHours: Number(data?.daily_bonus_hours ?? DEFAULT_ECONOMY.dailyBonusHours),
+    brokeReloadAmount: Number(data?.broke_reload_amount ?? DEFAULT_ECONOMY.brokeReloadAmount),
   };
+  economyFetchedAt = Date.now();
+  return economyCache;
 }
 
-async function debit(userId: string, amount: number, wallet: 'active' | 'main' = 'active'): Promise<number> {
+async function debitRpc(userId: string, amount: number, wallet: 'active' | 'main' = 'active'): Promise<number> {
   const amt = Math.round(amount);
   const { data, error } = await sb().rpc('debit_active_balance', {
     p_user_id: userId,
@@ -300,122 +744,9 @@ async function debit(userId: string, amount: number, wallet: 'active' | 'main' =
   return Number(data);
 }
 
-async function creditMain(userId: string, delta: number): Promise<void> {
+async function creditMainRpc(userId: string, delta: number): Promise<void> {
   if (Math.round(delta) === 0) return;
   await sb().rpc('adjust_main_balance', { p_user_id: userId, p_delta: Math.round(delta) });
-}
-
-async function settleBet(params: {
-  user: PublicUser;
-  game: GameId;
-  bet: number;
-  payout: number;
-  multiplier: number;
-  meta?: string;
-  creditPayout?: boolean;
-  wallet?: 'active' | 'main';
-  seed?: string;
-  hash?: string;
-  roundRef?: string;
-  outcome?: string;
-}): Promise<PublicUser> {
-  const betAmt = Math.round(params.bet);
-  const payAmt = Math.round(Math.max(0, params.payout));
-  const mult = Math.round(params.multiplier * 100) / 100;
-  const now = Date.now();
-  const net = payAmt - betAmt;
-  const useT = params.wallet !== 'main' && Boolean(params.user.activeTournamentId);
-
-  if (useT && params.user.activeTournamentId) {
-    const tid = params.user.activeTournamentId;
-    const { data: tp } = await sb()
-      .from('tournament_participants')
-      .select('balance, won, games_played, biggest_win')
-      .eq('tournament_id', tid)
-      .eq('user_id', params.user.id)
-      .single();
-    if (tp) {
-      await sb()
-        .from('tournament_participants')
-        .update({
-          balance: Number(tp.balance) + (params.creditPayout ? payAmt : 0),
-          won: Number(tp.won) + payAmt,
-          games_played: Number(tp.games_played) + 1,
-          biggest_win: Math.max(Number(tp.biggest_win), Math.max(0, net)),
-        })
-        .eq('tournament_id', tid)
-        .eq('user_id', params.user.id);
-    }
-  } else {
-    if (params.creditPayout && payAmt > 0) {
-      await creditMain(params.user.id, payAmt);
-    }
-    const { data: ur } = await sb()
-      .from('users')
-      .select('won, games_played, biggest_win, biggest_mult')
-      .eq('id', params.user.id)
-      .single();
-    if (ur) {
-      await sb()
-        .from('users')
-        .update({
-          won: Number(ur.won) + payAmt,
-          games_played: Number(ur.games_played) + 1,
-          biggest_win: Math.max(Number(ur.biggest_win), Math.max(0, net)),
-          biggest_mult: payAmt > 0 ? Math.max(Number(ur.biggest_mult), mult) : Number(ur.biggest_mult),
-          last_seen_at: now,
-        })
-        .eq('id', params.user.id);
-    }
-  }
-
-  const taggedMeta = useT ? `[Турнир] ${params.meta ?? ''}`.trim() : params.meta ?? null;
-  const feedId = uid('b');
-  await sb().from('bets').insert({
-    id: feedId,
-    user_id: params.user.id,
-    display_name: params.user.displayName,
-    avatar_color: params.user.avatarColor,
-    game: params.game,
-    bet: betAmt,
-    payout: payAmt,
-    multiplier: mult,
-    meta: taggedMeta,
-    created_at: now,
-  });
-
-  if (params.seed && params.hash) {
-    await sb().from('fair_logs').insert({
-      id: uid('f'),
-      game: params.game,
-      round_ref: params.roundRef ?? feedId,
-      server_seed_hash: params.hash,
-      server_seed: params.seed,
-      client_seed: `${params.game}:${params.user.id}`,
-      nonce: betAmt,
-      outcome: params.outcome ?? `${mult}x`,
-      created_at: now,
-    });
-  }
-
-  const updated = await fetchUser(params.user.id);
-  const feedItem: FeedItem = {
-    id: feedId,
-    userId: updated.id,
-    displayName: updated.displayName,
-    avatarColor: updated.avatarColor,
-    game: params.game,
-    bet: betAmt,
-    payout: payAmt,
-    multiplier: mult,
-    isBig: payAmt >= betAmt * 5 || net >= 2500,
-    meta: taggedMeta ?? undefined,
-    createdAt: now,
-  };
-  if (feedItem.isBig) {
-    broadcastEvent('toast:bigwin', feedItem);
-  }
-  return updated;
 }
 
 async function pushSystemChat(text: string): Promise<void> {
@@ -437,7 +768,11 @@ async function fetchTournaments(): Promise<TournamentView[]> {
     .neq('status', 'cancelled')
     .order('created_at', { ascending: false })
     .limit(20);
-  if (!rows || rows.length === 0) return [];
+  if (!rows || rows.length === 0) {
+    tournamentsCache = [];
+    tournamentsLoaded = true;
+    return [];
+  }
   const ids = rows.map((r) => String(r.id));
   const { data: parts } = await sb()
     .from('tournament_participants')
@@ -466,7 +801,7 @@ async function fetchTournaments(): Promise<TournamentView[]> {
     byT.set(tid, list);
   }
 
-  return rows
+  tournamentsCache = rows
     .map((r) => {
       const startBank = Number(r.start_bank);
       const list = (byT.get(String(r.id)) ?? [])
@@ -492,43 +827,64 @@ async function fetchTournaments(): Promise<TournamentView[]> {
       const order = { running: 0, lobby: 1, finished: 2, cancelled: 3 };
       return order[a.status] - order[b.status] || b.createdAt - a.createdAt;
     });
+  tournamentsLoaded = true;
+  return tournamentsCache;
 }
 
+const finishingTourns = new Set<string>();
 async function finishTournament(tid: string): Promise<void> {
-  const list = await fetchTournaments();
-  const t = list.find((x) => x.id === tid);
-  if (!t || t.status !== 'running') return;
-  // Atomic claim so two clients don't double-finish
-  const { data: claimed } = await sb()
-    .from('tournaments')
-    .update({ status: 'finished', ends_at: Date.now() })
-    .eq('id', tid)
-    .eq('status', 'running')
-    .select('id');
-  if (!claimed || claimed.length === 0) return;
+  if (finishingTourns.has(tid)) return;
+  finishingTourns.add(tid);
+  try {
+    await flushPendingWrites();
+    const list = await fetchTournaments();
+    const t = list.find((x) => x.id === tid);
+    if (!t || t.status !== 'running') return;
+    // Atomic claim so two clients don't double-finish
+    const { data: claimed } = await sb()
+      .from('tournaments')
+      .update({ status: 'finished', ends_at: Date.now() })
+      .eq('id', tid)
+      .eq('status', 'running')
+      .select('id');
+    if (!claimed || claimed.length === 0) return;
 
-  const ranked = [...t.participants].sort((a, b) => b.balance - a.balance || b.wagered - a.wagered);
-  const shares = ranked.length >= 3 ? [0.6, 0.3, 0.1] : [1.0];
-  for (let i = 0; i < ranked.length; i++) {
-    const p = ranked[i];
-    const prize = t.prizePool > 0 && i < shares.length ? Math.round(t.prizePool * shares[i]) : 0;
-    await sb()
-      .from('tournament_participants')
-      .update({ rank: i + 1, prize_won: prize })
-      .eq('tournament_id', tid)
-      .eq('user_id', p.userId);
-    if (prize > 0) await creditMain(p.userId, prize);
-  }
-  await sb().from('users').update({ active_tournament_id: null }).eq('active_tournament_id', tid);
-  const updated = (await fetchTournaments()).find((x) => x.id === tid);
-  if (updated) {
-    broadcastEvent('toast:tournament_end', updated);
-    const w = updated.participants[0];
-    if (w) {
-      await pushSystemChat(
-        `Турнир «${t.title}» завершён! Победитель: ${w.displayName} (${w.profit >= 0 ? '+' : ''}${w.profit.toLocaleString('ru-RU')} ◈)`
-      );
+    const ranked = [...t.participants].sort((a, b) => b.balance - a.balance || b.wagered - a.wagered);
+    const shares = ranked.length >= 3 ? [0.6, 0.3, 0.1] : [1.0];
+    await Promise.all(
+      ranked.map(async (p, i) => {
+        const prize = t.prizePool > 0 && i < shares.length ? Math.round(t.prizePool * shares[i]) : 0;
+        await sb()
+          .from('tournament_participants')
+          .update({ rank: i + 1, prize_won: prize })
+          .eq('tournament_id', tid)
+          .eq('user_id', p.userId);
+        if (prize > 0) await creditMainRpc(p.userId, prize);
+      })
+    );
+    await sb().from('users').update({ active_tournament_id: null }).eq('active_tournament_id', tid);
+    if (currentUserCache?.activeTournamentId === tid) {
+      currentUserCache = {
+        ...currentUserCache,
+        activeTournamentId: null,
+        tournamentBalance: null,
+        balance: currentUserCache.mainBalance,
+      };
+      localEmit('user:update', { ...currentUserCache });
     }
+    const updated = (await fetchTournaments()).find((x) => x.id === tid);
+    if (updated) {
+      localEmit('tournaments:update', [...tournamentsCache]);
+      broadcastEvent('toast:tournament_end', updated);
+      const w = updated.participants[0];
+      if (w) {
+        await pushSystemChat(
+          `Турнир «${t.title}» завершён! Победитель: ${w.displayName} (${w.profit >= 0 ? '+' : ''}${w.profit.toLocaleString('ru-RU')} ◈)`
+        );
+      }
+    }
+  } finally {
+    finishingTourns.delete(tid);
   }
 }
 
@@ -596,7 +952,7 @@ function getHiLoState(): HiLoState {
   };
 }
 
-// ---------- Realtime Socket Shim ----------
+// ---------- Realtime Socket Shim (zero polling!) ----------
 type Listener = (...args: unknown[]) => void;
 const listeners = new Map<string, Set<Listener>>();
 let dbChannel: RealtimeChannel | null = null;
@@ -613,22 +969,8 @@ function broadcastEvent(event: string, payload: unknown) {
   void broadcastChannel?.send({ type: 'broadcast', event, payload });
 }
 
-async function fetchCrashSnapshot(): Promise<CrashSnapshot> {
-  const clk = getSyncedCrashClock();
-  const { data } = await sb()
-    .from('round_bets')
-    .select('*')
-    .eq('game', 'crash')
-    .eq('round_id', clk.roundId);
-  const bets: CrashPlayerBet[] = (data ?? []).map((b) => ({
-    userId: String(b.user_id),
-    displayName: String(b.display_name),
-    avatarColor: String(b.avatar_color),
-    amount: Number(b.amount),
-    autoCashout: b.auto_cashout === null ? null : Number(b.auto_cashout),
-    cashedOutAt: b.cashed_out_at === null ? null : Number(b.cashed_out_at),
-    payout: Number(b.payout),
-  }));
+function buildCrashSnapshot(now = Date.now()): CrashSnapshot {
+  const clk = getSyncedCrashClock(now);
   return {
     roundId: clk.roundId,
     phase: clk.phase,
@@ -638,28 +980,13 @@ async function fetchCrashSnapshot(): Promise<CrashSnapshot> {
     elapsedMs: clk.elapsedMs,
     serverSeedHash: clk.serverSeedHash,
     lastServerSeed: clk.phase === 'crashed' ? clk.serverSeed : null,
-    bets,
+    bets: crashRoundLoaded === clk.roundId ? crashBetsCache : [],
     history: getSyncedCrashHistory(clk.roundId),
   };
 }
 
-async function fetchRouletteSnapshot(): Promise<RouletteSnapshot> {
-  const clk = getSyncedRouletteClock();
-  const { data } = await sb()
-    .from('round_bets')
-    .select('*')
-    .eq('game', 'roulette')
-    .eq('round_id', clk.roundId);
-  const bets: RouletteBetEntry[] = (data ?? []).map((b) => ({
-    id: String(b.id),
-    userId: String(b.user_id),
-    displayName: String(b.display_name),
-    avatarColor: String(b.avatar_color),
-    type: String(b.bet_type) as RouletteBetType,
-    value: b.bet_value === null ? undefined : Number(b.bet_value),
-    amount: Number(b.amount),
-    payout: Number(b.payout),
-  }));
+function buildRouletteSnapshot(now = Date.now()): RouletteSnapshot {
+  const clk = getSyncedRouletteClock(now);
   return {
     roundId: clk.roundId,
     phase: clk.phase,
@@ -669,10 +996,51 @@ async function fetchRouletteSnapshot(): Promise<RouletteSnapshot> {
     resultColor: clk.phase === 'betting' ? null : clk.resultColor,
     serverSeedHash: clk.serverSeedHash,
     lastServerSeed: clk.phase === 'result' ? clk.serverSeed : null,
-    bets,
+    bets: rouletteRoundLoaded === clk.roundId ? rouletteBetsCache : [],
     history: getSyncedRouletteHistory(clk.roundId),
     spinSeed: clk.spinSeed,
   };
+}
+
+async function loadCrashBets(roundId: number): Promise<void> {
+  const { data } = await sb()
+    .from('round_bets')
+    .select('*')
+    .eq('game', 'crash')
+    .eq('round_id', roundId);
+  if (getSyncedCrashClock().roundId !== roundId) return;
+  crashRoundLoaded = roundId;
+  crashBetsCache = (data ?? []).map((b) => ({
+    userId: String(b.user_id),
+    displayName: String(b.display_name),
+    avatarColor: String(b.avatar_color),
+    amount: Number(b.amount),
+    autoCashout: b.auto_cashout === null ? null : Number(b.auto_cashout),
+    cashedOutAt: b.cashed_out_at === null ? null : Number(b.cashed_out_at),
+    payout: Number(b.payout),
+  }));
+  localEmit('crash:state', buildCrashSnapshot());
+}
+
+async function loadRouletteBets(roundId: number): Promise<void> {
+  const { data } = await sb()
+    .from('round_bets')
+    .select('*')
+    .eq('game', 'roulette')
+    .eq('round_id', roundId);
+  if (getSyncedRouletteClock().roundId !== roundId) return;
+  rouletteRoundLoaded = roundId;
+  rouletteBetsCache = (data ?? []).map((b) => ({
+    id: String(b.id),
+    userId: String(b.user_id),
+    displayName: String(b.display_name),
+    avatarColor: String(b.avatar_color),
+    type: String(b.bet_type) as RouletteBetType,
+    value: b.bet_value === null ? undefined : Number(b.bet_value),
+    amount: Number(b.amount),
+    payout: Number(b.payout),
+  }));
+  localEmit('roulette:state', buildRouletteSnapshot());
 }
 
 function trackPresence() {
@@ -687,93 +1055,135 @@ function trackPresence() {
   });
 }
 
-async function runSyncedTick() {
+// Pure RAM clock tick (ZERO HTTP requests per second!)
+function runSyncedClockTick() {
   if (!currentUserId || !currentUserCache) return;
   const now = Date.now();
+
+  // Crash clock
   const cClk = getSyncedCrashClock(now);
+  if (crashRoundLoaded !== cClk.roundId && (currentGame === 'crash' || currentGame === 'lobby')) {
+    crashRoundLoaded = cClk.roundId;
+    crashBetsCache = [];
+    void loadCrashBets(cClk.roundId);
+  }
+
   if (cClk.phase === 'flying') {
-    localEmit('crash:tick', { roundId: cClk.roundId, multiplier: cClk.multiplier, elapsedMs: cClk.elapsedMs });
-    // Check own auto-cashout
-    const { data: myBets } = await sb()
-      .from('round_bets')
-      .select('*')
-      .eq('game', 'crash')
-      .eq('round_id', cClk.roundId)
-      .eq('user_id', currentUserId)
-      .is('cashed_out_at', null);
-    for (const mb of myBets ?? []) {
-      const auto = mb.auto_cashout === null ? null : Number(mb.auto_cashout);
-      if (auto && cClk.multiplier >= auto && auto < cClk.crashPoint) {
-        const pay = Math.round(Number(mb.amount) * auto);
-        const { data: upd } = await sb()
-          .from('round_bets')
-          .update({ cashed_out_at: auto, payout: pay })
-          .eq('id', mb.id)
-          .is('cashed_out_at', null)
-          .select('id');
-        if (upd && upd.length > 0) {
-          const u = await settleBet({
-            user: currentUserCache, game: 'crash', bet: Number(mb.amount), payout: pay,
-            multiplier: auto, meta: `${auto.toFixed(2)}× (авто)`, creditPayout: true,
-            seed: cClk.serverSeed, hash: cClk.serverSeedHash, roundRef: `#${cClk.roundId}`,
-          });
-          localEmit('user:update', u);
-        }
-      }
+    if (currentGame === 'crash') {
+      localEmit('crash:tick', { roundId: cClk.roundId, multiplier: cClk.multiplier, elapsedMs: cClk.elapsedMs });
+    }
+    // Instant auto-cashout strictly from RAM cache
+    const myBet = crashRoundLoaded === cClk.roundId
+      ? crashBetsCache.find((b) => b.userId === currentUserId && b.cashedOutAt === null)
+      : undefined;
+    if (
+      myBet &&
+      myBet.autoCashout &&
+      cClk.multiplier >= myBet.autoCashout &&
+      myBet.autoCashout < cClk.crashPoint &&
+      !cashedCrashBetIds.has(`${cClk.roundId}:${currentUserId}`)
+    ) {
+      cashedCrashBetIds.add(`${cClk.roundId}:${currentUserId}`);
+      const mult = myBet.autoCashout;
+      const pay = Math.round(myBet.amount * mult);
+      myBet.cashedOutAt = mult;
+      myBet.payout = pay;
+      const u = applyOptimisticSettle({
+        game: 'crash',
+        bet: myBet.amount,
+        payout: pay,
+        multiplier: mult,
+        meta: `${mult.toFixed(2)}× (авто)`,
+        creditPayout: true,
+        seed: cClk.serverSeed,
+        hash: cClk.serverSeedHash,
+        roundRef: `#${cClk.roundId}`,
+      });
+      localEmit('user:update', u);
+      localEmit('crash:state', buildCrashSnapshot(now));
+      void sb()
+        .from('round_bets')
+        .update({ cashed_out_at: mult, payout: pay })
+        .eq('game', 'crash')
+        .eq('round_id', cClk.roundId)
+        .eq('user_id', currentUserId)
+        .is('cashed_out_at', null);
     }
   } else if (cClk.phase === 'crashed' && !settledCrashRounds.has(cClk.roundId)) {
     settledCrashRounds.add(cClk.roundId);
-    const { data: lostBets } = await sb()
-      .from('round_bets')
-      .select('*')
-      .eq('game', 'crash')
-      .eq('round_id', cClk.roundId)
-      .eq('user_id', currentUserId)
-      .is('cashed_out_at', null);
-    for (const lb of lostBets ?? []) {
-      const u = await settleBet({
-        user: currentUserCache, game: 'crash', bet: Number(lb.amount), payout: 0,
-        multiplier: 0, meta: `Краш ${cClk.crashPoint.toFixed(2)}×`, creditPayout: false,
+    const lostBet = crashRoundLoaded === cClk.roundId
+      ? crashBetsCache.find((b) => b.userId === currentUserId && b.cashedOutAt === null)
+      : undefined;
+    if (lostBet) {
+      const u = applyOptimisticSettle({
+        game: 'crash',
+        bet: lostBet.amount,
+        payout: 0,
+        multiplier: 0,
+        meta: `Краш ${cClk.crashPoint.toFixed(2)}×`,
+        creditPayout: false,
       });
       localEmit('user:update', u);
     }
   }
-  localEmit('crash:state', await fetchCrashSnapshot());
 
+  const cKey = `${cClk.roundId}:${cClk.phase}`;
+  if (cKey !== lastCrashPhaseKey) {
+    lastCrashPhaseKey = cKey;
+    if (currentGame === 'crash' || currentGame === 'lobby') {
+      localEmit('crash:state', buildCrashSnapshot(now));
+    }
+  }
+
+  // Roulette clock
   const rClk = getSyncedRouletteClock(now);
+  if (rouletteRoundLoaded !== rClk.roundId && (currentGame === 'roulette' || currentGame === 'lobby')) {
+    rouletteRoundLoaded = rClk.roundId;
+    rouletteBetsCache = [];
+    void loadRouletteBets(rClk.roundId);
+  }
+
   if (rClk.phase === 'result' && !settledRouletteRounds.has(rClk.roundId)) {
     settledRouletteRounds.add(rClk.roundId);
-    const { data: myRB } = await sb()
-      .from('round_bets')
-      .select('*')
-      .eq('game', 'roulette')
-      .eq('round_id', rClk.roundId)
-      .eq('user_id', currentUserId);
-    if (myRB && myRB.length > 0) {
+    const myRB = rouletteRoundLoaded === rClk.roundId
+      ? rouletteBetsCache.filter((b) => b.userId === currentUserId)
+      : [];
+    if (myRB.length > 0) {
       let totBet = 0;
       let totWin = 0;
       for (const b of myRB) {
-        const amt = Number(b.amount);
-        const w = evalRouletteBet(String(b.bet_type) as RouletteBetType, b.bet_value === null ? undefined : Number(b.bet_value), amt, rClk.resultNumber);
-        totBet += amt;
+        const w = evalRouletteBet(b.type, b.value, b.amount, rClk.resultNumber);
+        b.payout = w;
+        totBet += b.amount;
         totWin += w;
       }
-      const u = await settleBet({
-        user: currentUserCache, game: 'roulette', bet: totBet, payout: totWin,
+      const u = applyOptimisticSettle({
+        game: 'roulette',
+        bet: totBet,
+        payout: totWin,
         multiplier: totBet > 0 ? totWin / totBet : 0,
         meta: `Сектор ${rClk.resultNumber} (${rouletteColor(rClk.resultNumber)})`,
-        creditPayout: true, seed: rClk.serverSeed, hash: rClk.serverSeedHash, roundRef: `#${rClk.roundId}`,
+        creditPayout: true,
+        seed: rClk.serverSeed,
+        hash: rClk.serverSeedHash,
+        roundRef: `#${rClk.roundId}`,
       });
       localEmit('user:update', u);
     }
   }
-  localEmit('roulette:state', await fetchRouletteSnapshot());
 
-  // Check expired tournaments
-  const { data: runningT } = await sb().from('tournaments').select('id, ends_at').eq('status', 'running');
-  for (const t of runningT ?? []) {
-    if (t.ends_at && now >= Number(t.ends_at)) {
-      await finishTournament(String(t.id));
+  const rKey = `${rClk.roundId}:${rClk.phase}`;
+  if (rKey !== lastRoulettePhaseKey) {
+    lastRoulettePhaseKey = rKey;
+    if (currentGame === 'roulette' || currentGame === 'lobby') {
+      localEmit('roulette:state', buildRouletteSnapshot(now));
+    }
+  }
+
+  // Check expired tournaments strictly from RAM cache (0 HTTP unless expired!)
+  for (const t of tournamentsCache) {
+    if (t.status === 'running' && t.endsAt && now >= t.endsAt) {
+      void finishTournament(t.id);
     }
   }
 }
@@ -789,8 +1199,21 @@ export const supabaseSocketShim = {
   emit(event: string, ...args: unknown[]) {
     const ack = typeof args[args.length - 1] === 'function' ? (args[args.length - 1] as (r: unknown) => void) : undefined;
     if (event === 'presence:game') {
-      currentGame = args[0] as GameId;
+      const nextGame = args[0] as GameId;
+      currentGame = nextGame;
       trackPresence();
+      if (nextGame === 'crash') {
+        const rid = getSyncedCrashClock().roundId;
+        localEmit('crash:state', buildCrashSnapshot());
+        if (crashRoundLoaded !== rid) void loadCrashBets(rid);
+      } else if (nextGame === 'roulette') {
+        const rid = getSyncedRouletteClock().roundId;
+        localEmit('roulette:state', buildRouletteSnapshot());
+        if (rouletteRoundLoaded !== rid) void loadRouletteBets(rid);
+      } else if (nextGame === 'lobby') {
+        localEmit('crash:state', buildCrashSnapshot());
+        localEmit('roulette:state', buildRouletteSnapshot());
+      }
       return;
     }
     if (!currentUserId || !currentUserCache) return;
@@ -801,10 +1224,27 @@ export const supabaseSocketShim = {
       if (currentUserCache.isBanned || currentUserCache.isMuted) {
         return ack?.({ ok: false, error: currentUserCache.isBanned ? 'Аккаунт заблокирован' : 'Вам отключили чат' });
       }
+      const msgId = uid('m');
+      const now = Date.now();
+      localEmit('chat:message', {
+        id: msgId,
+        userId: currentUserCache.id,
+        displayName: currentUserCache.displayName,
+        avatarColor: currentUserCache.avatarColor,
+        text,
+        isSystem: false,
+        createdAt: now,
+      } satisfies ChatMessage);
+      ack?.({ ok: true });
       void sb().from('chat_messages').insert({
-        id: uid('m'), user_id: currentUserCache.id, display_name: currentUserCache.displayName,
-        avatar_color: currentUserCache.avatarColor, text, is_system: false, created_at: Date.now(),
-      }).then(({ error }) => ack?.(error ? { ok: false, error: error.message } : { ok: true }));
+        id: msgId,
+        user_id: currentUserCache.id,
+        display_name: currentUserCache.displayName,
+        avatar_color: currentUserCache.avatarColor,
+        text,
+        is_system: false,
+        created_at: now,
+      });
       return;
     }
 
@@ -812,45 +1252,86 @@ export const supabaseSocketShim = {
       const p = args[0] as { amount: number; autoCashout?: number | null };
       const clk = getSyncedCrashClock();
       if (clk.phase !== 'waiting') return ack?.({ ok: false, error: 'Раунд уже идёт' });
-      void (async () => {
-        try {
-          await debit(currentUserId!, p.amount);
-          await sb().from('round_bets').insert({
-            id: uid('cb'), game: 'crash', round_id: clk.roundId,
-            user_id: currentUserCache!.id, display_name: currentUserCache!.displayName,
-            avatar_color: currentUserCache!.avatarColor, amount: Math.round(p.amount),
-            auto_cashout: p.autoCashout ?? null, cashed_out_at: null, payout: 0, created_at: Date.now(),
-          });
-          localEmit('user:update', await fetchUser(currentUserId!));
-          localEmit('crash:state', await fetchCrashSnapshot());
-          ack?.({ ok: true });
-        } catch (e) {
-          ack?.({ ok: false, error: (e as Error).message });
+      if (crashRoundLoaded === clk.roundId && crashBetsCache.some((b) => b.userId === currentUserId)) {
+        return ack?.({ ok: false, error: 'Ставка уже сделана' });
+      }
+      try {
+        const amt = Math.round(p.amount);
+        const u = applyOptimisticDebit(amt);
+        const auto = p.autoCashout && p.autoCashout >= 1.05 ? p.autoCashout : null;
+        if (crashRoundLoaded !== clk.roundId) {
+          crashRoundLoaded = clk.roundId;
+          crashBetsCache = [];
         }
-      })();
+        const entry: CrashPlayerBet = {
+          userId: u.id,
+          displayName: u.displayName,
+          avatarColor: u.avatarColor,
+          amount: amt,
+          autoCashout: auto,
+          cashedOutAt: null,
+          payout: 0,
+        };
+        crashBetsCache = [...crashBetsCache, entry];
+        localEmit('user:update', u);
+        localEmit('crash:state', buildCrashSnapshot());
+        ack?.({ ok: true });
+        void sb().from('round_bets').insert({
+          id: uid('cb'),
+          game: 'crash',
+          round_id: clk.roundId,
+          user_id: u.id,
+          display_name: u.displayName,
+          avatar_color: u.avatarColor,
+          amount: amt,
+          auto_cashout: auto,
+          cashed_out_at: null,
+          payout: 0,
+          created_at: Date.now(),
+        });
+      } catch (e) {
+        ack?.({ ok: false, error: (e as Error).message });
+      }
       return;
     }
 
     if (event === 'crash:cashout') {
       const clk = getSyncedCrashClock();
       if (clk.phase !== 'flying') return ack?.({ ok: false, error: 'Раунд не активен' });
-      void (async () => {
-        const { data: bet } = await sb().from('round_bets').select('*')
-          .eq('game', 'crash').eq('round_id', clk.roundId).eq('user_id', currentUserId!)
-          .is('cashed_out_at', null).maybeSingle();
-        if (!bet) return ack?.({ ok: false, error: 'Нет активной ставки' });
-        const mult = Math.min(clk.crashPoint, clk.multiplier);
-        if (mult >= clk.crashPoint) return ack?.({ ok: false, error: 'График уже упал' });
-        const payout = Math.round(Number(bet.amount) * mult);
-        await sb().from('round_bets').update({ cashed_out_at: mult, payout }).eq('id', bet.id);
-        const u = await settleBet({
-          user: currentUserCache!, game: 'crash', bet: Number(bet.amount), payout, multiplier: mult,
-          meta: `${mult.toFixed(2)}×`, creditPayout: true, seed: clk.serverSeed, hash: clk.serverSeedHash,
-        });
-        localEmit('user:update', u);
-        localEmit('crash:state', await fetchCrashSnapshot());
-        ack?.({ ok: true, payout, multiplier: mult });
-      })();
+      const bet = crashRoundLoaded === clk.roundId
+        ? crashBetsCache.find((b) => b.userId === currentUserId && b.cashedOutAt === null)
+        : undefined;
+      if (!bet) return ack?.({ ok: false, error: 'Нет активной ставки' });
+      if (cashedCrashBetIds.has(`${clk.roundId}:${currentUserId}`)) {
+        return ack?.({ ok: false, error: 'Уже выведено' });
+      }
+      const mult = Math.min(clk.crashPoint, clk.multiplier);
+      if (mult >= clk.crashPoint) return ack?.({ ok: false, error: 'График уже упал' });
+      cashedCrashBetIds.add(`${clk.roundId}:${currentUserId}`);
+      const payout = Math.round(bet.amount * mult);
+      bet.cashedOutAt = mult;
+      bet.payout = payout;
+      const u = applyOptimisticSettle({
+        game: 'crash',
+        bet: bet.amount,
+        payout,
+        multiplier: mult,
+        meta: `${mult.toFixed(2)}×`,
+        creditPayout: true,
+        seed: clk.serverSeed,
+        hash: clk.serverSeedHash,
+        roundRef: `#${clk.roundId}`,
+      });
+      localEmit('user:update', u);
+      localEmit('crash:state', buildCrashSnapshot());
+      ack?.({ ok: true, payout, multiplier: mult });
+      void sb()
+        .from('round_bets')
+        .update({ cashed_out_at: mult, payout })
+        .eq('game', 'crash')
+        .eq('round_id', clk.roundId)
+        .eq('user_id', currentUserId)
+        .is('cashed_out_at', null);
       return;
     }
 
@@ -858,23 +1339,43 @@ export const supabaseSocketShim = {
       const p = args[0] as { type: RouletteBetType; amount: number; value?: number };
       const clk = getSyncedRouletteClock();
       if (clk.phase !== 'betting') return ack?.({ ok: false, error: 'Приём ставок закрыт' });
-      void (async () => {
-        try {
-          await debit(currentUserId!, p.amount);
-          await sb().from('round_bets').insert({
-            id: uid('rb'), game: 'roulette', round_id: clk.roundId,
-            user_id: currentUserCache!.id, display_name: currentUserCache!.displayName,
-            avatar_color: currentUserCache!.avatarColor, bet_type: p.type,
-            bet_value: p.type === 'straight' ? p.value ?? 0 : null,
-            amount: Math.round(p.amount), created_at: Date.now(),
-          });
-          localEmit('user:update', await fetchUser(currentUserId!));
-          localEmit('roulette:state', await fetchRouletteSnapshot());
-          ack?.({ ok: true });
-        } catch (e) {
-          ack?.({ ok: false, error: (e as Error).message });
+      try {
+        const amt = Math.round(p.amount);
+        const u = applyOptimisticDebit(amt);
+        if (rouletteRoundLoaded !== clk.roundId) {
+          rouletteRoundLoaded = clk.roundId;
+          rouletteBetsCache = [];
         }
-      })();
+        const betId = uid('rb');
+        const entry: RouletteBetEntry = {
+          id: betId,
+          userId: u.id,
+          displayName: u.displayName,
+          avatarColor: u.avatarColor,
+          type: p.type,
+          value: p.type === 'straight' ? p.value ?? 0 : undefined,
+          amount: amt,
+          payout: 0,
+        };
+        rouletteBetsCache = [...rouletteBetsCache, entry];
+        localEmit('user:update', u);
+        localEmit('roulette:state', buildRouletteSnapshot());
+        ack?.({ ok: true });
+        void sb().from('round_bets').insert({
+          id: betId,
+          game: 'roulette',
+          round_id: clk.roundId,
+          user_id: u.id,
+          display_name: u.displayName,
+          avatar_color: u.avatarColor,
+          bet_type: p.type,
+          bet_value: p.type === 'straight' ? p.value ?? 0 : null,
+          amount: amt,
+          created_at: Date.now(),
+        });
+      } catch (e) {
+        ack?.({ ok: false, error: (e as Error).message });
+      }
       return;
     }
 
@@ -884,17 +1385,26 @@ export const supabaseSocketShim = {
         try {
           const amt = Math.round(p.amount);
           if (amt < 50) throw new Error('Минимальная дуэль — 50 ◈');
-          await debit(currentUserId!, amt, 'main');
+          await flushPendingWrites();
+          await debitRpc(currentUserId!, amt, 'main');
           const seed = randHex(16);
           const duel: Record<string, unknown> = {
             id: uid('d'), creator_id: currentUserCache!.id, creator_name: currentUserCache!.displayName,
             creator_color: currentUserCache!.avatarColor, creator_side: p.side, amount: amt,
             status: 'open', server_seed_hash: fastHash(seed), server_seed: seed, created_at: Date.now(),
           };
+          const mapped = mapDuelRow(duel);
+          duelsCache = [mapped, ...duelsCache];
+          currentUserCache = {
+            ...currentUserCache!,
+            mainBalance: currentUserCache!.mainBalance - amt,
+            balance: currentUserCache!.activeTournamentId ? currentUserCache!.balance : currentUserCache!.mainBalance - amt,
+          };
+          localEmit('user:update', { ...currentUserCache });
+          localEmit('duels:update', duelsCache);
           await sb().from('duels').insert(duel);
-          localEmit('user:update', await fetchUser(currentUserId!));
-          broadcastEvent('toast:duel', mapDuelRow(duel));
-          await pushSystemChat(`${currentUserCache!.displayName} создал дуэль на ${amt.toLocaleString('ru-RU')} ◈`);
+          broadcastEvent('toast:duel', mapped);
+          void pushSystemChat(`${currentUserCache!.displayName} создал дуэль на ${amt.toLocaleString('ru-RU')} ◈`);
           ack?.({ ok: true });
         } catch (e) {
           ack?.({ ok: false, error: (e as Error).message });
@@ -906,10 +1416,15 @@ export const supabaseSocketShim = {
     if (event === 'duels:cancel') {
       const id = String(args[0] ?? '');
       void (async () => {
+        await flushPendingWrites();
         const { data: d } = await sb().from('duels').select('*').eq('id', id).maybeSingle();
         if (!d || d.status !== 'open' || d.creator_id !== currentUserId) return ack?.({ ok: false, error: 'Нельзя отменить' });
-        await sb().from('duels').update({ status: 'cancelled' }).eq('id', id);
-        await creditMain(currentUserId!, Number(d.amount));
+        await Promise.all([
+          sb().from('duels').update({ status: 'cancelled' }).eq('id', id),
+          creditMainRpc(currentUserId!, Number(d.amount)),
+        ]);
+        duelsCache = duelsCache.filter((x) => x.id !== id);
+        localEmit('duels:update', duelsCache);
         localEmit('user:update', await fetchUser(currentUserId!));
         ack?.({ ok: true });
       })();
@@ -920,30 +1435,41 @@ export const supabaseSocketShim = {
       const id = String(args[0] ?? '');
       void (async () => {
         try {
+          await flushPendingWrites();
           const { data: d } = await sb().from('duels').select('*').eq('id', id).maybeSingle();
           if (!d || d.status !== 'open') throw new Error('Дуэль уже занята');
           if (d.creator_id === currentUserId) throw new Error('Нельзя против себя');
           const amt = Number(d.amount);
-          await debit(currentUserId!, amt, 'main');
+          await debitRpc(currentUserId!, amt, 'main');
           const resultSide = Math.random() < 0.5 ? 'heads' : 'tails';
           const creatorWon = resultSide === d.creator_side;
           const winnerId = creatorWon ? String(d.creator_id) : currentUserId!;
           const winnerName = creatorWon ? String(d.creator_name) : currentUserCache!.displayName;
-          await sb().from('duels').update({
+          const patch = {
             status: 'flipping', opponent_id: currentUserCache!.id, opponent_name: currentUserCache!.displayName,
             opponent_color: currentUserCache!.avatarColor, result_side: resultSide,
             winner_id: winnerId, winner_name: winnerName, flip_starts_at: Date.now(),
-          }).eq('id', id);
-          localEmit('user:update', await fetchUser(currentUserId!));
+          };
+          await sb().from('duels').update(patch).eq('id', id);
+          currentUserCache = {
+            ...currentUserCache!,
+            mainBalance: currentUserCache!.mainBalance - amt,
+            balance: currentUserCache!.activeTournamentId ? currentUserCache!.balance : currentUserCache!.mainBalance - amt,
+          };
+          localEmit('user:update', { ...currentUserCache });
           setTimeout(() => {
             void (async () => {
-              await sb().from('duels').update({ status: 'done', resolved_at: Date.now() }).eq('id', id);
-              await creditMain(winnerId, amt * 2);
-              const meAfter = await fetchUser(currentUserId!);
-              localEmit('user:update', meAfter);
-              await pushSystemChat(`${winnerName} забрал дуэль ${(amt * 2).toLocaleString('ru-RU')} ◈ (${resultSide === 'heads' ? 'Орёл' : 'Решка'})`);
+              await Promise.all([
+                sb().from('duels').update({ status: 'done', resolved_at: Date.now() }).eq('id', id),
+                creditMainRpc(winnerId, amt * 2),
+              ]);
+              if (winnerId === currentUserId) {
+                await flushPendingWrites();
+                localEmit('user:update', await fetchUser(currentUserId!));
+              }
+              void pushSystemChat(`${winnerName} забрал дуэль ${(amt * 2).toLocaleString('ru-RU')} ◈ (${resultSide === 'heads' ? 'Орёл' : 'Решка'})`);
             })();
-          }, 2800);
+          }, 2600);
           ack?.({ ok: true });
         } catch (e) {
           ack?.({ ok: false, error: (e as Error).message });
@@ -954,28 +1480,55 @@ export const supabaseSocketShim = {
 };
 
 export function connectSupabaseSocket() {
+  bindLifecycleFlush();
   if (dbChannel) void sb().removeChannel(dbChannel);
   if (broadcastChannel) void sb().removeChannel(broadcastChannel);
   if (presenceChannel) void sb().removeChannel(presenceChannel);
   if (syncTimer) window.clearInterval(syncTimer);
 
-  // Initial sync payload
+  // Initial sync payload (single parallel Promise.all)
   void (async () => {
     if (!currentUserId) return;
-    const [u, crash, roulette, duelsRes, tourns, feedRes, chatRes] = await Promise.all([
-      fetchUser(currentUserId),
-      fetchCrashSnapshot(),
-      fetchRouletteSnapshot(),
+    const cClk = getSyncedCrashClock();
+    const rClk = getSyncedRouletteClock();
+    const [duelsRes, tourns, feedRes, chatRes, crashBetsRes, rltBetsRes] = await Promise.all([
       sb().from('duels').select('*').neq('status', 'cancelled').order('created_at', { ascending: false }).limit(25),
       fetchTournaments(),
       sb().from('bets').select('*').order('created_at', { ascending: false }).limit(35),
       sb().from('chat_messages').select('*').order('created_at', { ascending: false }).limit(50),
+      sb().from('round_bets').select('*').eq('game', 'crash').eq('round_id', cClk.roundId),
+      sb().from('round_bets').select('*').eq('game', 'roulette').eq('round_id', rClk.roundId),
     ]);
+    duelsCache = (duelsRes.data ?? []).map((r) => mapDuelRow(r as Record<string, unknown>));
+    crashRoundLoaded = cClk.roundId;
+    crashBetsCache = (crashBetsRes.data ?? []).map((b) => ({
+      userId: String(b.user_id),
+      displayName: String(b.display_name),
+      avatarColor: String(b.avatar_color),
+      amount: Number(b.amount),
+      autoCashout: b.auto_cashout === null ? null : Number(b.auto_cashout),
+      cashedOutAt: b.cashed_out_at === null ? null : Number(b.cashed_out_at),
+      payout: Number(b.payout),
+    }));
+    rouletteRoundLoaded = rClk.roundId;
+    rouletteBetsCache = (rltBetsRes.data ?? []).map((b) => ({
+      id: String(b.id),
+      userId: String(b.user_id),
+      displayName: String(b.display_name),
+      avatarColor: String(b.avatar_color),
+      type: String(b.bet_type) as RouletteBetType,
+      value: b.bet_value === null ? undefined : Number(b.bet_value),
+      amount: Number(b.amount),
+      payout: Number(b.payout),
+    }));
+
+    // Re-sync cached user's tournament wallet once tournamentsCache is warm
+    const u = currentUserCache;
     localEmit('sync:init', {
       user: u,
-      crash,
-      roulette,
-      duels: (duelsRes.data ?? []).map((r) => mapDuelRow(r as Record<string, unknown>)),
+      crash: buildCrashSnapshot(),
+      roulette: buildRouletteSnapshot(),
+      duels: duelsCache,
       tournaments: tourns,
       feed: (feedRes.data ?? []).map((r) => mapFeedRow(r as Record<string, unknown>)),
       chat: (chatRes.data ?? []).reverse().map((r) => mapChatRow(r as Record<string, unknown>)),
@@ -990,25 +1543,122 @@ export function connectSupabaseSocket() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'bets' }, (p) => {
       localEmit('feed:item', mapFeedRow(p.new as Record<string, unknown>));
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'duels' }, () => {
-      void sb().from('duels').select('*').neq('status', 'cancelled').order('created_at', { ascending: false }).limit(25)
-        .then(({ data }) => localEmit('duels:update', (data ?? []).map((r) => mapDuelRow(r as Record<string, unknown>))));
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'duels' }, (p) => {
+      const row = (p.new ?? p.old) as Record<string, unknown> | undefined;
+      if (!row?.id) return;
+      const id = String(row.id);
+      if (p.eventType === 'DELETE' || String(row.status) === 'cancelled') {
+        duelsCache = duelsCache.filter((d) => d.id !== id);
+      } else {
+        const mapped = mapDuelRow(row);
+        const idx = duelsCache.findIndex((d) => d.id === id);
+        if (idx >= 0) {
+          duelsCache = [...duelsCache];
+          duelsCache[idx] = mapped;
+        } else {
+          duelsCache = [mapped, ...duelsCache].slice(0, 25);
+        }
+      }
+      localEmit('duels:update', duelsCache);
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'tournaments' }, () => {
       void fetchTournaments().then((t) => localEmit('tournaments:update', t));
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'tournament_participants' }, () => {
-      void fetchTournaments().then((t) => localEmit('tournaments:update', t));
-      if (currentUserId) void fetchUser(currentUserId).then((u) => localEmit('user:update', u));
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'tournament_participants' }, (p) => {
+      const row = (p.new ?? p.old) as Record<string, unknown> | undefined;
+      // Ignore echoed writes from our own rapid tournament bets
+      if (row && String(row.user_id) === currentUserId && isWriteBusy()) return;
+      void fetchTournaments().then((t) => {
+        localEmit('tournaments:update', t);
+        if (currentUserId && row && String(row.user_id) === currentUserId && currentUserCache) {
+          const activeT = t.find((x) => x.id === currentUserCache!.activeTournamentId && x.status === 'running');
+          const tp = activeT?.participants.find((pt) => pt.userId === currentUserId);
+          if (activeT && tp) {
+            currentUserCache = { ...currentUserCache, balance: tp.balance, tournamentBalance: tp.balance };
+            localEmit('user:update', { ...currentUserCache });
+          }
+        }
+      });
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'round_bets' }, () => {
-      void fetchCrashSnapshot().then((s) => localEmit('crash:state', s));
-      void fetchRouletteSnapshot().then((s) => localEmit('roulette:state', s));
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'round_bets' }, (p) => {
+      const row = (p.new ?? p.old) as Record<string, unknown> | undefined;
+      if (!row?.game) return;
+      const game = String(row.game);
+      const rid = Number(row.round_id);
+      if (game === 'crash' && rid === getSyncedCrashClock().roundId) {
+        if (String(row.user_id) === currentUserId && p.eventType === 'INSERT' && crashBetsCache.some((b) => b.userId === currentUserId)) {
+          return;
+        }
+        const entry: CrashPlayerBet = {
+          userId: String(row.user_id),
+          displayName: String(row.display_name),
+          avatarColor: String(row.avatar_color),
+          amount: Number(row.amount),
+          autoCashout: row.auto_cashout === null ? null : Number(row.auto_cashout),
+          cashedOutAt: row.cashed_out_at === null ? null : Number(row.cashed_out_at),
+          payout: Number(row.payout),
+        };
+        const idx = crashBetsCache.findIndex((b) => b.userId === entry.userId);
+        crashRoundLoaded = rid;
+        if (p.eventType === 'DELETE') {
+          crashBetsCache = crashBetsCache.filter((b) => b.userId !== entry.userId);
+        } else if (idx >= 0) {
+          crashBetsCache = [...crashBetsCache];
+          crashBetsCache[idx] = entry;
+        } else {
+          crashBetsCache = [...crashBetsCache, entry];
+        }
+        if (currentGame === 'crash' || currentGame === 'lobby') {
+          localEmit('crash:state', buildCrashSnapshot());
+        }
+      } else if (game === 'roulette' && rid === getSyncedRouletteClock().roundId) {
+        const entryId = String(row.id);
+        if (String(row.user_id) === currentUserId && p.eventType === 'INSERT' && rouletteBetsCache.some((b) => b.id === entryId)) {
+          return;
+        }
+        const entry: RouletteBetEntry = {
+          id: entryId,
+          userId: String(row.user_id),
+          displayName: String(row.display_name),
+          avatarColor: String(row.avatar_color),
+          type: String(row.bet_type) as RouletteBetType,
+          value: row.bet_value === null ? undefined : Number(row.bet_value),
+          amount: Number(row.amount),
+          payout: Number(row.payout),
+        };
+        rouletteRoundLoaded = rid;
+        const idx = rouletteBetsCache.findIndex((b) => b.id === entryId);
+        if (p.eventType === 'DELETE') {
+          rouletteBetsCache = rouletteBetsCache.filter((b) => b.id !== entryId);
+        } else if (idx >= 0) {
+          rouletteBetsCache = [...rouletteBetsCache];
+          rouletteBetsCache[idx] = entry;
+        } else {
+          rouletteBetsCache = [...rouletteBetsCache, entry];
+        }
+        if (currentGame === 'roulette' || currentGame === 'lobby') {
+          localEmit('roulette:state', buildRouletteSnapshot());
+        }
+      }
     })
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'users' }, (p) => {
-      if (currentUserId && String((p.new as Record<string, unknown>).id) === currentUserId) {
-        void fetchUser(currentUserId).then((u) => localEmit('user:update', u));
-      }
+      const row = p.new as Record<string, unknown>;
+      if (!currentUserId || String(row.id) !== currentUserId) return;
+      // Ignore echoed updates triggered by our own pending/in-flight writes!
+      if (isWriteBusy()) return;
+      const mapped = mapUserRowSync(row);
+      currentUserCache = mapped;
+      localEmit('user:update', mapped);
+    })
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'economy_settings' }, (p) => {
+      const d = p.new as Record<string, unknown>;
+      economyCache = {
+        startingBalance: Number(d.starting_balance ?? DEFAULT_ECONOMY.startingBalance),
+        dailyBonusAmount: Number(d.daily_bonus_amount ?? DEFAULT_ECONOMY.dailyBonusAmount),
+        dailyBonusHours: Number(d.daily_bonus_hours ?? DEFAULT_ECONOMY.dailyBonusHours),
+        brokeReloadAmount: Number(d.broke_reload_amount ?? DEFAULT_ECONOMY.brokeReloadAmount),
+      };
+      economyFetchedAt = Date.now();
     })
     .subscribe();
 
@@ -1035,14 +1685,14 @@ export function connectSupabaseSocket() {
       if (status === 'SUBSCRIBED') trackPresence();
     });
 
-  syncTimer = window.setInterval(() => {
-    void runSyncedTick();
-  }, 1000);
+  // Pure RAM clock tick every 300ms (0 network requests!)
+  syncTimer = window.setInterval(runSyncedClockTick, 300);
 
   return supabaseSocketShim;
 }
 
 export function disconnectSupabaseSocket() {
+  if (hasPendingWork()) void flushPendingWrites();
   if (dbChannel) void sb().removeChannel(dbChannel);
   if (broadcastChannel) void sb().removeChannel(broadcastChannel);
   if (presenceChannel) void sb().removeChannel(presenceChannel);
@@ -1051,7 +1701,7 @@ export function disconnectSupabaseSocket() {
   syncTimer = null;
 }
 
-// ---------- API Adapter (same contract as REST api.ts) ----------
+// ---------- API Adapter (0ms optimistic instant & turn-based games!) ----------
 export const supabaseApi = {
   getConfig: async (): Promise<AppConfig> => {
     const eco = await fetchEconomy();
@@ -1066,7 +1716,6 @@ export const supabaseApi = {
   authTelegram: async () => {
     let tgUser = window.Telegram?.WebApp?.initDataUnsafe?.user ?? null;
     if (!tgUser?.id) {
-      // Fallback: parse user straight from initData or URL hash #tgWebAppData=...
       try {
         const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
         const raw =
@@ -1091,23 +1740,34 @@ export const supabaseApi = {
     const username = tgUser.username ? `@${tgUser.username}` : `id${tgId.slice(-5)}`;
     const { data: existing, error: selErr } = await sb().from('users').select('*').eq('tg_id', tgId).maybeSingle();
     if (selErr) throw new Error(`Ошибка базы: ${selErr.message}`);
-    let id: string;
+    let userRow: Record<string, unknown>;
     if (existing) {
-      id = String(existing.id);
-      const { error: updErr } = await sb().from('users').update({ username, display_name: displayName, last_seen_at: Date.now() }).eq('id', id);
-      if (updErr) throw new Error(`Ошибка обновления: ${updErr.message}`);
+      const { data: updated, error: updErr } = await sb()
+        .from('users')
+        .update({ username, display_name: displayName, last_seen_at: Date.now() })
+        .eq('id', String(existing.id))
+        .select('*')
+        .single();
+      if (updErr || !updated) throw new Error(`Ошибка обновления: ${updErr?.message ?? 'unknown'}`);
+      userRow = updated as Record<string, unknown>;
     } else {
-      id = uid('u');
+      const id = uid('u');
       const eco = await fetchEconomy();
-      const { error: insErr } = await sb().from('users').insert({
-        id, tg_id: tgId, username, display_name: displayName, avatar_color: pickColor(tgId),
-        balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
-      });
-      if (insErr) throw new Error(`Ошибка создания профиля: ${insErr.message}`);
+      const { data: inserted, error: insErr } = await sb()
+        .from('users')
+        .insert({
+          id, tg_id: tgId, username, display_name: displayName, avatar_color: pickColor(tgId),
+          balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
+        })
+        .select('*')
+        .single();
+      if (insErr || !inserted) throw new Error(`Ошибка создания профиля: ${insErr?.message ?? 'unknown'}`);
+      userRow = inserted as Record<string, unknown>;
     }
-    currentUserId = id;
-    const user = await fetchUser(id);
-    return { token: `sb:${id}`, user };
+    currentUserId = String(userRow.id);
+    const user = await mapUserRow(userRow);
+    currentUserCache = user;
+    return { token: `sb:${currentUserId}`, user };
   },
 
   authDev: async (name: string) => {
@@ -1117,27 +1777,38 @@ export const supabaseApi = {
     const id = `dev_${key}`;
     const { data: existing, error: selErr } = await sb().from('users').select('*').eq('id', id).maybeSingle();
     if (selErr) throw new Error(`Ошибка базы: ${selErr.message}`);
+    let userRow: Record<string, unknown>;
     if (!existing) {
       const eco = await fetchEconomy();
-      const { error: insErr } = await sb().from('users').insert({
-        id, tg_id: null, username: `@${key}`, display_name: clean, avatar_color: pickColor(key),
-        balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
-      });
-      if (insErr) throw new Error(`Ошибка создания: ${insErr.message}`);
+      const { data: inserted, error: insErr } = await sb()
+        .from('users')
+        .insert({
+          id, tg_id: null, username: `@${key}`, display_name: clean, avatar_color: pickColor(key),
+          balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
+        })
+        .select('*')
+        .single();
+      if (insErr || !inserted) throw new Error(`Ошибка создания: ${insErr?.message ?? 'unknown'}`);
+      userRow = inserted as Record<string, unknown>;
+    } else {
+      userRow = existing as Record<string, unknown>;
     }
     currentUserId = id;
-    const user = await fetchUser(id);
+    const user = await mapUserRow(userRow);
+    currentUserCache = user;
     return { token: `sb:${id}`, user };
   },
 
   getMe: async (tokenOverride?: string | null) => {
     if (!currentUserId && tokenOverride?.startsWith('sb:')) currentUserId = tokenOverride.slice(3);
     if (!currentUserId) throw new Error('Требуется вход');
-    const user = await fetchUser(currentUserId);
-    const { data: bets } = await sb().from('bets').select('*').eq('user_id', currentUserId).order('created_at', { ascending: false }).limit(25);
+    const [user, betsRes] = await Promise.all([
+      currentUserCache ? Promise.resolve(currentUserCache) : fetchUser(currentUserId),
+      sb().from('bets').select('*').eq('user_id', currentUserId).order('created_at', { ascending: false }).limit(25),
+    ]);
     return {
       user,
-      recentBets: (bets ?? []).map((r) => mapFeedRow(r as Record<string, unknown>)),
+      recentBets: (betsRes.data ?? []).map((r) => mapFeedRow(r as Record<string, unknown>)),
       minesState: getMinesState(),
       blackjackState: getBjState(),
       towerState: getTowerState(),
@@ -1146,19 +1817,21 @@ export const supabaseApi = {
   },
 
   claimBonus: async () => {
-    const eco = await fetchEconomy();
-    const u = await fetchUser(currentUserId!);
+    await flushPendingWrites();
+    const [eco, u] = await Promise.all([fetchEconomy(), fetchUser(currentUserId!)]);
     const nextAt = u.lastBonusAt + eco.dailyBonusHours * 3600 * 1000;
     if (Date.now() < nextAt) throw new Error('Бонус пока недоступен');
-    await creditMain(u.id, eco.dailyBonusAmount);
-    await sb().from('users').update({ last_bonus_at: Date.now() }).eq('id', u.id);
+    await Promise.all([
+      creditMainRpc(u.id, eco.dailyBonusAmount),
+      sb().from('users').update({ last_bonus_at: Date.now() }).eq('id', u.id),
+    ]);
     const updated = await fetchUser(u.id);
     return { ok: true as const, amount: eco.dailyBonusAmount, balance: updated.mainBalance, user: updated };
   },
 
   brokeReload: async () => {
-    const eco = await fetchEconomy();
-    const u = await fetchUser(currentUserId!);
+    await flushPendingWrites();
+    const [eco, u] = await Promise.all([fetchEconomy(), fetchUser(currentUserId!)]);
     if (u.mainBalance >= 100) throw new Error('Доступно при основном балансе меньше 100 ◈');
     await sb().from('users').update({ balance: eco.brokeReloadAmount }).eq('id', u.id);
     const updated = await fetchUser(u.id);
@@ -1166,25 +1839,27 @@ export const supabaseApi = {
   },
 
   transfer: async (toUserId: string, amount: number, note?: string) => {
+    await flushPendingWrites();
     const { data } = await sb().rpc('transfer_chips', {
       p_from_id: currentUserId!, p_to_id: toUserId, p_amount: Math.round(amount), p_note: note ?? null,
     });
     if (!data) throw new Error('Недостаточно фишек или неверный перевод');
-    const updated = await fetchUser(currentUserId!);
-    const to = await fetchUser(toUserId);
+    const [updated, to] = await Promise.all([fetchUser(currentUserId!), fetchUser(toUserId)]);
     broadcastEvent('toast:tip', { toUserId, fromName: updated.displayName, amount: Math.round(amount), note });
-    await pushSystemChat(`${updated.displayName} перевёл ${Math.round(amount).toLocaleString('ru-RU')} ◈ → ${to.displayName}`);
+    void pushSystemChat(`${updated.displayName} перевёл ${Math.round(amount).toLocaleString('ru-RU')} ◈ → ${to.displayName}`);
     return { ok: true as const, user: updated };
   },
 
   getUsers: async () => {
+    if (!tournamentsLoaded) await fetchTournaments();
     const { data } = await sb().from('users').select('*').order('balance', { ascending: false }).limit(100);
-    return { users: await Promise.all((data ?? []).map((r) => mapUserRow(r as Record<string, unknown>))) };
+    return { users: (data ?? []).map((r) => mapUserRowSync(r as Record<string, unknown>)) };
   },
 
   getLeaderboard: async (sort: 'balance' | 'profit' | 'biggestWin' | 'wagered') => {
+    if (!tournamentsLoaded) await fetchTournaments();
     const { data } = await sb().from('users').select('*').limit(100);
-    const users = await Promise.all((data ?? []).map((r) => mapUserRow(r as Record<string, unknown>)));
+    const users = (data ?? []).map((r) => mapUserRowSync(r as Record<string, unknown>));
     users.sort((a, b) => {
       if (sort === 'profit') return (b.won - b.wagered) - (a.won - a.wagered);
       if (sort === 'biggestWin') return b.biggestWin - a.biggestWin;
@@ -1214,29 +1889,44 @@ export const supabaseApi = {
     return { records };
   },
 
-  // Mines
+  // Mines (0ms!)
   minesState: async () => getMinesState(),
   minesStart: async (bet: number, minesCount: number) => {
-    await debit(currentUserId!, bet);
+    const u = applyOptimisticDebit(bet);
     const positions = Array.from({ length: 25 }, (_, i) => i);
-    for (let i = positions.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [positions[i], positions[j]] = [positions[j], positions[i]]; }
+    for (let i = positions.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [positions[i], positions[j]] = [positions[j], positions[i]];
+    }
     const seed = randHex(16);
-    minesMem = { gameId: uid('mn'), bet: Math.round(bet), minesCount, minePositions: positions.slice(0, minesCount), revealed: [], status: 'playing', payout: 0, seed, hash: fastHash(seed) };
-    return { state: getMinesState(), user: await fetchUser(currentUserId!) };
+    minesMem = {
+      gameId: uid('mn'), bet: Math.round(bet), minesCount,
+      minePositions: positions.slice(0, minesCount), revealed: [],
+      status: 'playing', payout: 0, seed, hash: fastHash(seed),
+    };
+    return { state: getMinesState(), user: u };
   },
   minesReveal: async (tileIndex: number) => {
     if (!minesMem || minesMem.status !== 'playing') throw new Error('Нет активной игры');
     if (minesMem.minePositions.includes(tileIndex)) {
-      minesMem.status = 'lost'; minesMem.revealed.push(tileIndex);
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'mines', bet: minesMem.bet, payout: 0, multiplier: 0, meta: `${minesMem.minesCount} мин • взрыв`, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId });
+      minesMem.status = 'lost';
+      minesMem.revealed.push(tileIndex);
+      const u = applyOptimisticSettle({
+        game: 'mines', bet: minesMem.bet, payout: 0, multiplier: 0,
+        meta: `${minesMem.minesCount} мин • взрыв`, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId,
+      });
       return { state: getMinesState(), hitMine: true, user: u };
     }
     minesMem.revealed.push(tileIndex);
     if (minesMem.revealed.length >= 25 - minesMem.minesCount) {
       const m = minesMult(minesMem.revealed.length, minesMem.minesCount);
       const p = Math.round(minesMem.bet * m);
-      minesMem.status = 'won'; minesMem.payout = p;
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'mines', bet: minesMem.bet, payout: p, multiplier: m, meta: `${minesMem.minesCount} мин • чисто`, creditPayout: true, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId });
+      minesMem.status = 'won';
+      minesMem.payout = p;
+      const u = applyOptimisticSettle({
+        game: 'mines', bet: minesMem.bet, payout: p, multiplier: m,
+        meta: `${minesMem.minesCount} мин • чисто`, creditPayout: true, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId,
+      });
       return { state: getMinesState(), hitMine: false, user: u };
     }
     return { state: getMinesState(), hitMine: false };
@@ -1245,43 +1935,58 @@ export const supabaseApi = {
     if (!minesMem || minesMem.status !== 'playing' || minesMem.revealed.length === 0) throw new Error('Откройте клетку');
     const m = minesMult(minesMem.revealed.length, minesMem.minesCount);
     const p = Math.round(minesMem.bet * m);
-    minesMem.status = 'won'; minesMem.payout = p;
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'mines', bet: minesMem.bet, payout: p, multiplier: m, meta: `${minesMem.minesCount} мин • ${minesMem.revealed.length} алм.`, creditPayout: true, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId });
+    minesMem.status = 'won';
+    minesMem.payout = p;
+    const u = applyOptimisticSettle({
+      game: 'mines', bet: minesMem.bet, payout: p, multiplier: m,
+      meta: `${minesMem.minesCount} мин • ${minesMem.revealed.length} алм.`, creditPayout: true, seed: minesMem.seed, hash: minesMem.hash, roundRef: minesMem.gameId,
+    });
     return { state: getMinesState(), user: u };
   },
 
-  // Plinko (kept compatible + instant queue path)
+  // Plinko
   plinkoDrop: async (bet: number, rows: PlinkoRows, risk: PlinkoRisk) => {
-    const { result, commit } = plinkoDropInstant(bet, rows, risk);
-    const user = await commit;
+    const { result, user } = plinkoDropInstant(bet, rows, risk);
     return { result, user };
   },
 
-  // Blackjack
+  // Blackjack (0ms!)
   bjState: async () => getBjState(),
   bjDeal: async (bet: number) => {
-    await debit(currentUserId!, bet);
+    const uAfterDebit = applyOptimisticDebit(bet);
     const deck = freshShuffledDeck();
     const seed = randHex(16);
-    bjMem = { gameId: uid('bj'), bet: Math.round(bet), deck, playerCards: [deck.pop()!, deck.pop()!], dealerCards: [deck.pop()!, deck.pop()!], status: 'playing', payout: 0, seed, hash: fastHash(seed) };
+    bjMem = {
+      gameId: uid('bj'), bet: Math.round(bet), deck,
+      playerCards: [deck.pop()!, deck.pop()!], dealerCards: [deck.pop()!, deck.pop()!],
+      status: 'playing', payout: 0, seed, hash: fastHash(seed),
+    };
     const pt = bjHandTotal(bjMem.playerCards);
     const dt = bjHandTotal(bjMem.dealerCards);
     if (pt === 21 || dt === 21) {
       const status = pt === 21 && dt === 21 ? 'push' : pt === 21 ? 'blackjack' : 'lose';
       const payout = status === 'blackjack' ? Math.round(bjMem.bet * 2.5) : status === 'push' ? bjMem.bet : 0;
-      bjMem.status = status; bjMem.payout = payout;
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'blackjack', bet: bjMem.bet, payout, multiplier: payout / bjMem.bet, meta: status, creditPayout: true, seed, hash: bjMem.hash });
+      bjMem.status = status;
+      bjMem.payout = payout;
+      const u = applyOptimisticSettle({
+        game: 'blackjack', bet: bjMem.bet, payout, multiplier: payout / bjMem.bet,
+        meta: status, creditPayout: true, seed, hash: bjMem.hash,
+      });
       return { state: getBjState(), user: u };
     }
-    return { state: getBjState(), user: await fetchUser(currentUserId!) };
+    return { state: getBjState(), user: uAfterDebit };
   },
   bjHit: async () => {
     if (!bjMem || bjMem.status !== 'playing') throw new Error('Нет раздачи');
     bjMem.playerCards.push(bjMem.deck.pop()!);
     const pt = bjHandTotal(bjMem.playerCards);
     if (pt > 21) {
-      bjMem.status = 'bust'; bjMem.payout = 0;
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'blackjack', bet: bjMem.bet, payout: 0, multiplier: 0, meta: `Перебор ${pt}`, seed: bjMem.seed, hash: bjMem.hash });
+      bjMem.status = 'bust';
+      bjMem.payout = 0;
+      const u = applyOptimisticSettle({
+        game: 'blackjack', bet: bjMem.bet, payout: 0, multiplier: 0,
+        meta: `Перебор ${pt}`, seed: bjMem.seed, hash: bjMem.hash,
+      });
       return { state: getBjState(), user: u };
     }
     if (pt === 21) return supabaseApi.bjStand();
@@ -1294,61 +1999,97 @@ export const supabaseApi = {
     const dt = bjHandTotal(bjMem.dealerCards);
     const status = dt > 21 || pt > dt ? 'win' : pt === dt ? 'push' : 'lose';
     const payout = status === 'win' ? bjMem.bet * 2 : status === 'push' ? bjMem.bet : 0;
-    bjMem.status = status; bjMem.payout = payout;
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'blackjack', bet: bjMem.bet, payout, multiplier: payout / bjMem.bet, meta: `${pt}:${dt}`, creditPayout: true, seed: bjMem.seed, hash: bjMem.hash });
+    bjMem.status = status;
+    bjMem.payout = payout;
+    const u = applyOptimisticSettle({
+      game: 'blackjack', bet: bjMem.bet, payout, multiplier: payout / bjMem.bet,
+      meta: `${pt}:${dt}`, creditPayout: true, seed: bjMem.seed, hash: bjMem.hash,
+    });
     return { state: getBjState(), user: u };
   },
   bjDouble: async () => {
     if (!bjMem || bjMem.status !== 'playing' || bjMem.playerCards.length !== 2) throw new Error('Недоступно');
-    await debit(currentUserId!, bjMem.bet);
+    applyOptimisticDebit(bjMem.bet);
     bjMem.bet *= 2;
     bjMem.playerCards.push(bjMem.deck.pop()!);
     if (bjHandTotal(bjMem.playerCards) > 21) {
-      bjMem.status = 'bust'; bjMem.payout = 0;
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'blackjack', bet: bjMem.bet, payout: 0, multiplier: 0, meta: 'Дабл • перебор', seed: bjMem.seed, hash: bjMem.hash });
+      bjMem.status = 'bust';
+      bjMem.payout = 0;
+      const u = applyOptimisticSettle({
+        game: 'blackjack', bet: bjMem.bet, payout: 0, multiplier: 0,
+        meta: 'Дабл • перебор', seed: bjMem.seed, hash: bjMem.hash,
+      });
       return { state: getBjState(), user: u };
     }
     return supabaseApi.bjStand();
   },
 
-  // Slots, Dice, Wheel, Cases, Keno
-  slotsSpin: async (bet: number) => {
-    await debit(currentUserId!, bet);
-    const result = rollSlotsResult(Math.round(bet));
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'slots', bet: result.bet, payout: result.payout, multiplier: result.multiplier, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    return { result, user: u };
-  },
-  diceRoll: async (bet: number, target: number, direction: 'over' | 'under') => {
-    await debit(currentUserId!, bet);
-    const result = rollDiceResult(Math.round(bet), target, direction);
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'dice', bet: result.bet, payout: result.payout, multiplier: result.multiplier, meta: `${direction === 'over' ? '>' : '<'} ${target} → ${result.roll}`, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    return { result, user: u };
-  },
-  wheelSpin: async (bet: number, segments: WheelSegments, risk: WheelRisk) => {
-    await debit(currentUserId!, bet);
-    const result = rollWheelResult(Math.round(bet), segments, risk);
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'wheel', bet: result.bet, payout: result.payout, multiplier: result.multiplier, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    return { result, user: u };
-  },
+  // Slots, Dice, Wheel, Cases, Keno (0ms!)
+  slotsSpin: async (bet: number) =>
+    applyOptimisticRound({
+      bet,
+      game: 'slots',
+      roll: () => {
+        const res = rollSlotsResult(Math.round(bet));
+        return { result: res, payout: res.payout, multiplier: res.multiplier, seed: res.serverSeed, hash: res.serverSeedHash, roundRef: res.id };
+      },
+    }),
+  diceRoll: async (bet: number, target: number, direction: 'over' | 'under') =>
+    applyOptimisticRound({
+      bet,
+      game: 'dice',
+      roll: () => {
+        const res = rollDiceResult(Math.round(bet), target, direction);
+        return {
+          result: res, payout: res.payout, multiplier: res.multiplier,
+          meta: `${direction === 'over' ? '>' : '<'} ${target} → ${res.roll}`,
+          seed: res.serverSeed, hash: res.serverSeedHash, roundRef: res.id,
+        };
+      },
+    }),
+  wheelSpin: async (bet: number, segments: WheelSegments, risk: WheelRisk) =>
+    applyOptimisticRound({
+      bet,
+      game: 'wheel',
+      roll: () => {
+        const res = rollWheelResult(Math.round(bet), segments, risk);
+        return { result: res, payout: res.payout, multiplier: res.multiplier, seed: res.serverSeed, hash: res.serverSeedHash, roundRef: res.id };
+      },
+    }),
   casesList: async () => ({ cases: CLIENT_CASES }),
   caseOpen: async (caseId: CaseId) => {
     const def = CLIENT_CASES.find((c) => c.id === caseId)!;
-    await debit(currentUserId!, def.price);
-    const result = rollCaseResult(caseId);
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'cases', bet: result.price, payout: result.payout, multiplier: result.winner.mult, meta: `${def.name} → ${result.winner.label}`, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    return { result, user: u };
+    return applyOptimisticRound({
+      bet: def.price,
+      game: 'cases',
+      roll: () => {
+        const res = rollCaseResult(caseId);
+        return {
+          result: res, payout: res.payout, multiplier: res.winner.mult,
+          meta: `${def.name} → ${res.winner.label}`,
+          seed: res.serverSeed, hash: res.serverSeedHash, roundRef: res.id,
+        };
+      },
+    });
   },
-  kenoPlay: async (bet: number, picks: number[], risk: KenoRisk) => {
-    await debit(currentUserId!, bet);
-    const result = rollKenoResult(Math.round(bet), picks, risk);
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'keno', bet: result.bet, payout: result.payout, multiplier: result.multiplier, meta: `${result.hits.length}/${result.picks.length} совп.`, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    return { result, user: u };
-  },
+  kenoPlay: async (bet: number, picks: number[], risk: KenoRisk) =>
+    applyOptimisticRound({
+      bet,
+      game: 'keno',
+      roll: () => {
+        const res = rollKenoResult(Math.round(bet), picks, risk);
+        return {
+          result: res, payout: res.payout, multiplier: res.multiplier,
+          meta: `${res.hits.length}/${res.picks.length} совп.`,
+          seed: res.serverSeed, hash: res.serverSeedHash, roundRef: res.id,
+        };
+      },
+    }),
 
-  // Tower
+  // Tower (0ms!)
   towerState: async () => getTowerState(),
   towerStart: async (bet: number, difficulty: TowerDifficulty) => {
-    await debit(currentUserId!, bet);
+    const u = applyOptimisticDebit(bet);
     const c = TOWER_CFG[difficulty];
     const traps: number[][] = [];
     for (let r = 0; r < c.rows; r++) {
@@ -1358,8 +2099,12 @@ export const supabaseApi = {
       traps.push(t);
     }
     const seed = randHex(16);
-    towerMem = { gameId: uid('tw'), bet: Math.round(bet), difficulty, cols: c.cols, rows: c.rows, traps, picks: [], status: 'playing', payout: 0, seed, hash: fastHash(seed) };
-    return { state: getTowerState(), user: await fetchUser(currentUserId!) };
+    towerMem = {
+      gameId: uid('tw'), bet: Math.round(bet), difficulty,
+      cols: c.cols, rows: c.rows, traps, picks: [],
+      status: 'playing', payout: 0, seed, hash: fastHash(seed),
+    };
+    return { state: getTowerState(), user: u };
   },
   towerPick: async (col: number) => {
     if (!towerMem || towerMem.status !== 'playing') throw new Error('Нет игры');
@@ -1367,14 +2112,21 @@ export const supabaseApi = {
     towerMem.picks.push(col);
     if (towerMem.traps[row].includes(col)) {
       towerMem.status = 'lost';
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'tower', bet: towerMem.bet, payout: 0, multiplier: 0, meta: `этаж ${row + 1}`, seed: towerMem.seed, hash: towerMem.hash });
+      const u = applyOptimisticSettle({
+        game: 'tower', bet: towerMem.bet, payout: 0, multiplier: 0,
+        meta: `этаж ${row + 1}`, seed: towerMem.seed, hash: towerMem.hash,
+      });
       return { state: getTowerState(), hitTrap: true, user: u };
     }
     if (towerMem.picks.length >= towerMem.rows) {
       const m = towerMult(towerMem.picks.length, towerMem.difficulty);
       const p = Math.round(towerMem.bet * m);
-      towerMem.status = 'won'; towerMem.payout = p;
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'tower', bet: towerMem.bet, payout: p, multiplier: m, meta: 'Вершина', creditPayout: true, seed: towerMem.seed, hash: towerMem.hash });
+      towerMem.status = 'won';
+      towerMem.payout = p;
+      const u = applyOptimisticSettle({
+        game: 'tower', bet: towerMem.bet, payout: p, multiplier: m,
+        meta: 'Вершина', creditPayout: true, seed: towerMem.seed, hash: towerMem.hash,
+      });
       return { state: getTowerState(), hitTrap: false, user: u };
     }
     return { state: getTowerState(), hitTrap: false };
@@ -1383,19 +2135,26 @@ export const supabaseApi = {
     if (!towerMem || towerMem.status !== 'playing' || towerMem.picks.length === 0) throw new Error('Выберите плиту');
     const m = towerMult(towerMem.picks.length, towerMem.difficulty);
     const p = Math.round(towerMem.bet * m);
-    towerMem.status = 'won'; towerMem.payout = p;
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'tower', bet: towerMem.bet, payout: p, multiplier: m, meta: `этаж ${towerMem.picks.length}`, creditPayout: true, seed: towerMem.seed, hash: towerMem.hash });
+    towerMem.status = 'won';
+    towerMem.payout = p;
+    const u = applyOptimisticSettle({
+      game: 'tower', bet: towerMem.bet, payout: p, multiplier: m,
+      meta: `этаж ${towerMem.picks.length}`, creditPayout: true, seed: towerMem.seed, hash: towerMem.hash,
+    });
     return { state: getTowerState(), user: u };
   },
 
-  // Hi-Lo
+  // Hi-Lo (0ms!)
   hiloState: async () => getHiLoState(),
   hiloStart: async (bet: number) => {
-    await debit(currentUserId!, bet);
+    const u = applyOptimisticDebit(bet);
     const c = randomCard();
     const seed = randHex(16);
-    hiloMem = { gameId: uid('hl'), bet: Math.round(bet), currentCard: c, history: [c], multiplier: 1, status: 'playing', payout: 0, seed, hash: fastHash(seed) };
-    return { state: getHiLoState(), user: await fetchUser(currentUserId!) };
+    hiloMem = {
+      gameId: uid('hl'), bet: Math.round(bet), currentCard: c,
+      history: [c], multiplier: 1, status: 'playing', payout: 0, seed, hash: fastHash(seed),
+    };
+    return { state: getHiLoState(), user: u };
   },
   hiloGuess: async (choice: 'higher' | 'lower') => {
     if (!hiloMem || hiloMem.status !== 'playing') throw new Error('Нет серии');
@@ -1404,10 +2163,14 @@ export const supabaseApi = {
     const nc = randomCard();
     const nv = cardRankVal(nc.rank);
     const won = choice === 'higher' ? (pv === 1 ? nv > pv : nv >= pv) : (pv === 13 ? nv < pv : nv <= pv);
-    hiloMem.currentCard = nc; hiloMem.history.push(nc);
+    hiloMem.currentCard = nc;
+    hiloMem.history.push(nc);
     if (!won) {
       hiloMem.status = 'lost';
-      const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'hilo', bet: hiloMem.bet, payout: 0, multiplier: 0, seed: hiloMem.seed, hash: hiloMem.hash });
+      const u = applyOptimisticSettle({
+        game: 'hilo', bet: hiloMem.bet, payout: 0, multiplier: 0,
+        seed: hiloMem.seed, hash: hiloMem.hash,
+      });
       return { state: getHiLoState(), won: false, user: u };
     }
     hiloMem.multiplier = Math.min(500, hiloMem.multiplier * (choice === 'higher' ? odds.higherMult : odds.lowerMult));
@@ -1416,24 +2179,30 @@ export const supabaseApi = {
   hiloSkip: async () => {
     if (!hiloMem || hiloMem.status !== 'playing') throw new Error('Нет серии');
     const nc = randomCard();
-    hiloMem.currentCard = nc; hiloMem.history.push(nc);
+    hiloMem.currentCard = nc;
+    hiloMem.history.push(nc);
     return { state: getHiLoState() };
   },
   hiloCashout: async () => {
     if (!hiloMem || hiloMem.status !== 'playing' || hiloMem.multiplier <= 1) throw new Error('Угадайте карту');
     const m = Math.round(hiloMem.multiplier * 100) / 100;
     const p = Math.round(hiloMem.bet * m);
-    hiloMem.status = 'won'; hiloMem.payout = p;
-    const u = await settleBet({ user: await fetchUser(currentUserId!), game: 'hilo', bet: hiloMem.bet, payout: p, multiplier: m, creditPayout: true, seed: hiloMem.seed, hash: hiloMem.hash });
+    hiloMem.status = 'won';
+    hiloMem.payout = p;
+    const u = applyOptimisticSettle({
+      game: 'hilo', bet: hiloMem.bet, payout: p, multiplier: m,
+      creditPayout: true, seed: hiloMem.seed, hash: hiloMem.hash,
+    });
     return { state: getHiLoState(), user: u };
   },
 
   // Tournaments
   getTournaments: async () => ({ tournaments: await fetchTournaments() }),
   createTournament: async (data: { title?: string; durationMin: number; startBank: number; buyIn?: number }) => {
+    await flushPendingWrites();
     const u = await fetchUser(currentUserId!);
     const buyIn = Math.max(0, Math.round(data.buyIn ?? 0));
-    if (buyIn > 0) await debit(u.id, buyIn, 'main');
+    if (buyIn > 0) await debitRpc(u.id, buyIn, 'main');
     const id = uid('tr');
     const title = (data.title ?? '').trim().slice(0, 32) || `Гонка ${data.durationMin} мин`;
     await sb().from('tournaments').insert({
@@ -1444,15 +2213,16 @@ export const supabaseApi = {
       tournament_id: id, user_id: u.id, display_name: u.displayName, avatar_color: u.avatarColor,
       balance: Math.round(data.startBank), joined_at: Date.now(),
     });
-    await pushSystemChat(`${u.displayName} создал турнир «${title}» (${data.durationMin} мин, банк ${data.startBank.toLocaleString('ru-RU')} ◈)`);
+    void pushSystemChat(`${u.displayName} создал турнир «${title}» (${data.durationMin} мин, банк ${data.startBank.toLocaleString('ru-RU')} ◈)`);
     return { tournament: (await fetchTournaments()).find((x) => x.id === id)! };
   },
   joinTournament: async (id: string) => {
-    const u = await fetchUser(currentUserId!);
-    const t = (await fetchTournaments()).find((x) => x.id === id);
+    await flushPendingWrites();
+    const [u, list] = await Promise.all([fetchUser(currentUserId!), fetchTournaments()]);
+    const t = list.find((x) => x.id === id);
     if (!t || t.status !== 'lobby') throw new Error('Лобби недоступно');
     if (t.buyIn > 0) {
-      await debit(u.id, t.buyIn, 'main');
+      await debitRpc(u.id, t.buyIn, 'main');
       await sb().from('tournaments').update({ prize_pool: t.prizePool + t.buyIn }).eq('id', id);
     }
     await sb().from('tournament_participants').insert({
@@ -1462,51 +2232,64 @@ export const supabaseApi = {
     return { ok: true as const };
   },
   leaveTournament: async (id: string) => {
+    await flushPendingWrites();
     const t = (await fetchTournaments()).find((x) => x.id === id);
     if (!t || t.status !== 'lobby') throw new Error('Нельзя выйти');
     if (t.buyIn > 0) {
-      await creditMain(currentUserId!, t.buyIn);
+      await creditMainRpc(currentUserId!, t.buyIn);
       await sb().from('tournaments').update({ prize_pool: Math.max(0, t.prizePool - t.buyIn) }).eq('id', id);
     }
     await sb().from('tournament_participants').delete().eq('tournament_id', id).eq('user_id', currentUserId!);
     return { ok: true as const };
   },
   startTournament: async (id: string) => {
+    await flushPendingWrites();
     const t = (await fetchTournaments()).find((x) => x.id === id);
     if (!t || t.status !== 'lobby') throw new Error('Нельзя запустить');
     const now = Date.now();
     await sb().from('tournaments').update({ status: 'running', started_at: now, ends_at: now + t.durationSec * 1000 }).eq('id', id);
-    for (const p of t.participants) {
-      await sb().from('users').update({ active_tournament_id: id }).eq('id', p.userId);
+    await Promise.all(
+      t.participants.map((p) => sb().from('users').update({ active_tournament_id: id }).eq('id', p.userId))
+    );
+    await fetchTournaments();
+    if (currentUserId && t.participants.some((p) => p.userId === currentUserId)) {
+      localEmit('user:update', await fetchUser(currentUserId));
     }
-    await pushSystemChat(`Турнир «${t.title}» стартовал! Удачи всем!`);
+    void pushSystemChat(`Турнир «${t.title}» стартовал! Удачи всем!`);
     return { ok: true as const };
   },
   cancelTournament: async (id: string) => {
+    await flushPendingWrites();
     const t = (await fetchTournaments()).find((x) => x.id === id);
     if (!t) throw new Error('Не найден');
     if (t.buyIn > 0) {
-      for (const p of t.participants) await creditMain(p.userId, t.buyIn);
+      await Promise.all(t.participants.map((p) => creditMainRpc(p.userId, t.buyIn)));
     }
-    await sb().from('tournaments').update({ status: 'cancelled' }).eq('id', id);
-    await sb().from('users').update({ active_tournament_id: null }).eq('active_tournament_id', id);
+    await Promise.all([
+      sb().from('tournaments').update({ status: 'cancelled' }).eq('id', id),
+      sb().from('users').update({ active_tournament_id: null }).eq('active_tournament_id', id),
+    ]);
+    await fetchTournaments();
     return { ok: true as const };
   },
   switchTournamentWallet: async (tournamentId: string | null) => {
+    await flushPendingWrites();
     await sb().from('users').update({ active_tournament_id: tournamentId }).eq('id', currentUserId!);
+    await fetchTournaments();
     return { user: await fetchUser(currentUserId!) };
   },
 
   // Admin Panel (strictly owner TG ID)
   adminOverview: async (): Promise<AdminOverview> => {
     if (!currentUserCache?.isAdmin) throw new Error('Доступ запрещён');
+    await flushPendingWrites();
     const [usersRes, tourns, economy, logsRes] = await Promise.all([
       sb().from('users').select('*').order('balance', { ascending: false }).limit(100),
       fetchTournaments(),
-      fetchEconomy(),
+      fetchEconomy(true),
       sb().from('admin_logs').select('*').order('created_at', { ascending: false }).limit(40),
     ]);
-    const users = await Promise.all((usersRes.data ?? []).map((r) => mapUserRow(r as Record<string, unknown>)));
+    const users = (usersRes.data ?? []).map((r) => mapUserRowSync(r as Record<string, unknown>));
     const onlineState = presenceChannel?.presenceState<OnlinePlayer>() ?? {};
     const onlineIds = [...new Set(Object.values(onlineState).flat().map((p) => p.id))];
     const logs: AdminLogEntry[] = (logsRes.data ?? []).map((l) => ({
@@ -1531,16 +2314,20 @@ export const supabaseApi = {
   },
   adminBalance: async (userId: string, mode: 'add' | 'sub' | 'set', amount: number) => {
     if (!currentUserCache?.isAdmin) throw new Error('Доступ запрещён');
+    await flushPendingWrites();
     const target = await fetchUser(userId);
     const amt = Math.round(amount);
     const next = mode === 'add' ? target.mainBalance + amt : mode === 'sub' ? Math.max(0, target.mainBalance - amt) : Math.max(0, amt);
-    await sb().from('users').update({ balance: next }).eq('id', userId);
-    await sb().from('admin_logs').insert({ id: uid('al'), actor: currentUserCache.displayName, action: 'balance', target: target.displayName, details: `${mode} ${amt}`, created_at: Date.now() });
+    await Promise.all([
+      sb().from('users').update({ balance: next }).eq('id', userId),
+      sb().from('admin_logs').insert({ id: uid('al'), actor: currentUserCache.displayName, action: 'balance', target: target.displayName, details: `${mode} ${amt}`, created_at: Date.now() }),
+    ]);
     broadcastEvent('toast:tip', { toUserId: userId, fromName: 'Администрация', amount: mode === 'sub' ? -amt : amt });
     return { user: await fetchUser(userId) };
   },
   adminResetUser: async (userId: string) => {
     if (!currentUserCache?.isAdmin) throw new Error('Доступ запрещён');
+    await flushPendingWrites();
     const eco = await fetchEconomy();
     await sb().from('users').update({ balance: eco.startingBalance, wagered: 0, won: 0, games_played: 0, biggest_win: 0, biggest_mult: 0 }).eq('id', userId);
     return { user: await fetchUser(userId) };
@@ -1555,15 +2342,18 @@ export const supabaseApi = {
   },
   adminRain: async (amount: number, scope: 'all' | 'online', note?: string) => {
     if (!currentUserCache?.isAdmin) throw new Error('Доступ запрещён');
+    await flushPendingWrites();
     const amt = Math.round(amount);
     const { data: users } = await sb().from('users').select('id');
     const onlineIds = new Set(Object.values(presenceChannel?.presenceState<OnlinePlayer>() ?? {}).flat().map((p) => p.id));
     const targets = (users ?? []).filter((u) => scope === 'all' || onlineIds.has(String(u.id)));
-    for (const t of targets) {
-      await creditMain(String(t.id), amt);
-      broadcastEvent('toast:tip', { toUserId: String(t.id), fromName: 'Раздача клуба', amount: amt, note });
-    }
-    await pushSystemChat(`Раздача от владельца: +${amt.toLocaleString('ru-RU')} ◈ × ${targets.length} чел.`);
+    await Promise.all(
+      targets.map(async (t) => {
+        await creditMainRpc(String(t.id), amt);
+        broadcastEvent('toast:tip', { toUserId: String(t.id), fromName: 'Раздача клуба', amount: amt, note });
+      })
+    );
+    void pushSystemChat(`Раздача от владельца: +${amt.toLocaleString('ru-RU')} ◈ × ${targets.length} чел.`);
     return { ok: true as const, count: targets.length };
   },
   adminAnnounce: async (text: string) => {
@@ -1585,7 +2375,7 @@ export const supabaseApi = {
     if (patch.dailyBonusHours !== undefined) dbPatch.daily_bonus_hours = Math.max(1, Math.round(patch.dailyBonusHours));
     if (patch.brokeReloadAmount !== undefined) dbPatch.broke_reload_amount = Math.round(patch.brokeReloadAmount);
     await sb().from('economy_settings').update(dbPatch).eq('id', 1);
-    return { economy: await fetchEconomy() };
+    return { economy: await fetchEconomy(true) };
   },
   adminTournamentAction: async (id: string, action: 'start' | 'finish' | 'cancel') => {
     if (!currentUserCache?.isAdmin) throw new Error('Доступ запрещён');

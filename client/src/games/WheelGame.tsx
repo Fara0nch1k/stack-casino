@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Disc3, ShieldCheck } from 'lucide-react';
 import { BetControls } from '../components/BetControls';
 import { api } from '../lib/api';
+import { getCachedUser, isSupabaseMode } from '../lib/supabaseBackend';
 import { fmtChips, shortHash } from '../lib/format';
 import { sound } from '../lib/audio';
 import type { PublicUser, WheelRisk, WheelSegments, WheelSpinResult } from '../types';
@@ -49,6 +50,19 @@ export function WheelGame({
   const [spinning, setSpinning] = useState(false);
   const [lastResult, setLastResult] = useState<WheelSpinResult | null>(null);
   const [history, setHistory] = useState<WheelSpinResult[]>([]);
+  const endTimerRef = useRef<number | null>(null);
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+
+  useEffect(() => {
+    return () => {
+      if (endTimerRef.current !== null) window.clearTimeout(endTimerRef.current);
+      if (isSupabaseMode) {
+        const fresh = getCachedUser();
+        if (fresh) onUserUpdateRef.current(fresh);
+      }
+    };
+  }, []);
 
   const stateRef = useRef({
     angle: 0,
@@ -240,6 +254,9 @@ export function WheelGame({
     setSpinning(true);
     stateRef.current.resultLabel = '';
     sound.chip();
+    if (isSupabaseMode) {
+      onUserUpdate({ ...user, balance: Math.max(0, user.balance - bet) });
+    }
 
     try {
       const r = await api.wheelSpin(bet, segments, risk);
@@ -252,13 +269,14 @@ export function WheelGame({
       let delta = desired - currentMod;
       while (delta < 0) delta += Math.PI * 2;
       st.startAngle = st.angle;
-      st.targetAngle = st.angle + 6 * Math.PI * 2 + delta;
+      st.targetAngle = st.angle + 5 * Math.PI * 2 + delta;
       st.startTime = performance.now();
-      st.duration = 3300;
+      st.duration = 2350;
       st.active = true;
 
-      setTimeout(() => {
-        onUserUpdate(r.user);
+      if (endTimerRef.current !== null) window.clearTimeout(endTimerRef.current);
+      endTimerRef.current = window.setTimeout(() => {
+        onUserUpdateRef.current(r.user);
         setLastResult(r.result);
         setHistory((prev) => [r.result, ...prev].slice(0, 12));
         st.resultLabel = `${r.result.multiplier.toFixed(2)}×`;
@@ -271,7 +289,7 @@ export function WheelGame({
         } else {
           sound.bust();
         }
-      }, 3350);
+      }, 2400);
     } catch (e) {
       setSpinning(false);
       onNotify((e as Error).message, 'error');

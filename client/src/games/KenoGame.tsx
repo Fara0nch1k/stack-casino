@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Grid3X3, ShieldCheck, Shuffle, Trash2 } from 'lucide-react';
 import { BetControls } from '../components/BetControls';
 import { api } from '../lib/api';
+import { getCachedUser, isSupabaseMode } from '../lib/supabaseBackend';
 import { fmtChips, shortHash } from '../lib/format';
 import { sound } from '../lib/audio';
 import type { KenoResult, KenoRisk, PublicUser } from '../types';
@@ -44,6 +45,20 @@ export function KenoGame({
   const [revealedDrawn, setRevealedDrawn] = useState<number[]>([]);
   const [lastResult, setLastResult] = useState<KenoResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const timersRef = useRef<number[]>([]);
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+      if (isSupabaseMode) {
+        const fresh = getCachedUser();
+        if (fresh) onUserUpdateRef.current(fresh);
+      }
+    };
+  }, []);
 
   const toggle = (n: number) => {
     if (busy) return;
@@ -77,19 +92,24 @@ export function KenoGame({
     setRevealedDrawn([]);
     setLastResult(null);
     sound.chip();
+    if (isSupabaseMode) {
+      onUserUpdate({ ...user, balance: Math.max(0, user.balance - bet) });
+    }
 
     try {
       const r = await api.kenoPlay(bet, picks, risk);
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
       r.result.drawn.forEach((num, idx) => {
-        setTimeout(() => {
+        timersRef.current.push(window.setTimeout(() => {
           setRevealedDrawn((prev) => [...prev, num]);
           if (picks.includes(num)) sound.peg();
           else sound.tick();
-        }, 125 * (idx + 1));
+        }, 78 * idx + 20));
       });
 
-      setTimeout(() => {
-        onUserUpdate(r.user);
+      timersRef.current.push(window.setTimeout(() => {
+        onUserUpdateRef.current(r.user);
         setLastResult(r.result);
         setBusy(false);
         if (r.result.multiplier >= 5) {
@@ -100,7 +120,7 @@ export function KenoGame({
         } else {
           sound.bust();
         }
-      }, 1350);
+      }, 78 * r.result.drawn.length + 50));
     } catch (e) {
       setBusy(false);
       onNotify((e as Error).message, 'error');

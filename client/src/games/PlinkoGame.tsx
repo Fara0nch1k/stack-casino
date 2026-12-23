@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ShieldCheck, Triangle } from 'lucide-react';
 import { BetControls } from '../components/BetControls';
 import { api } from '../lib/api';
-import { isSupabaseMode, plinkoDropInstant } from '../lib/supabaseBackend';
+import { getCachedUser, isSupabaseMode, plinkoDropInstant } from '../lib/supabaseBackend';
 import { fmtChips } from '../lib/format';
 import { sound } from '../lib/audio';
 import { getSocket } from '../lib/socket';
@@ -66,10 +66,23 @@ export function PlinkoGame({
   const riskRef = useRef<PlinkoRisk>(risk);
   const userRef = useRef(user);
   const lastLaunchRef = useRef(0);
-  const pendingCommitsRef = useRef(0);
+  const pendingLandingPayoutRef = useRef(0);
+  const onUserUpdateRef = useRef(onUserUpdate);
   rowsRef.current = rows;
   riskRef.current = risk;
   userRef.current = user;
+  onUserUpdateRef.current = onUserUpdate;
+
+  // Always reconcile authoritative RAM balance if user navigates away mid-drop
+  useEffect(() => {
+    return () => {
+      if (isSupabaseMode && pendingLandingPayoutRef.current > 0) {
+        pendingLandingPayoutRef.current = 0;
+        const fresh = getCachedUser();
+        if (fresh) onUserUpdateRef.current(fresh);
+      }
+    };
+  }, []);
 
   // Listen for friends' live ball drops too!
   useEffect(() => {
@@ -199,19 +212,32 @@ export function PlinkoGame({
         if (elapsed < 0) continue;
         const progress = elapsed / b.stepMs;
 
-        if (elapsed >= totalMs + 160) {
+        if (elapsed >= totalMs + 140) {
           // Ball landed
           bucketBounceRef.current.set(b.result.bucket, 1);
           if (b.isMine) {
             if (b.result.multiplier >= 5) sound.bigWin();
             else if (b.result.multiplier >= 1) sound.win();
             else sound.chip();
+
+            if (isSupabaseMode) {
+              pendingLandingPayoutRef.current = Math.max(0, pendingLandingPayoutRef.current - b.result.payout);
+              const fresh = getCachedUser();
+              if (fresh) {
+                const shown = {
+                  ...fresh,
+                  balance: Math.max(0, fresh.balance - pendingLandingPayoutRef.current),
+                };
+                userRef.current = shown;
+                onUserUpdateRef.current(shown);
+              }
+            }
           }
           setLastHits((prev) =>
             [
               { id: b.result.id, mult: b.result.multiplier, name: b.result.displayName, mine: b.isMine },
               ...prev,
-            ].slice(0, 10)
+            ].slice(0, 12)
           );
           balls.splice(i, 1);
           continue;
@@ -298,18 +324,18 @@ export function PlinkoGame({
       return;
     }
 
-    const stepMs = rows === 16 ? 95 : rows === 12 ? 112 : 132;
+    const stepMs = rows === 16 ? 78 : rows === 12 ? 94 : 114;
     const nowPerf = performance.now();
     // Tiny stagger if spamming rapid clicks so balls cascade cleanly instead of overlapping
-    const launchAt = Math.max(nowPerf, lastLaunchRef.current + 38);
+    const launchAt = Math.max(nowPerf, lastLaunchRef.current + 32);
     lastLaunchRef.current = launchAt;
 
     if (isSupabaseMode) {
       try {
-        const { result, commit } = plinkoDropInstant(bet, rows, risk);
-        // Optimistic immediate balance deduction so spam clicks feel razor-sharp
-        const nextBalance = Math.max(0, curUser.balance - bet);
-        const optimisticUser = { ...curUser, balance: nextBalance };
+        const { result, user: latest } = plinkoDropInstant(bet, rows, risk);
+        pendingLandingPayoutRef.current += result.payout;
+        const shownBalance = Math.max(0, latest.balance - pendingLandingPayoutRef.current);
+        const optimisticUser = { ...latest, balance: shownBalance };
         userRef.current = optimisticUser;
         onUserUpdate(optimisticUser);
         ballsRef.current.push({
@@ -320,20 +346,6 @@ export function PlinkoGame({
           stepMs,
         });
         sound.chip();
-
-        pendingCommitsRef.current += 1;
-        void commit
-          .then((freshUser) => {
-            pendingCommitsRef.current = Math.max(0, pendingCommitsRef.current - 1);
-            if (pendingCommitsRef.current === 0) {
-              userRef.current = freshUser;
-              onUserUpdate(freshUser);
-            }
-          })
-          .catch((e) => {
-            pendingCommitsRef.current = Math.max(0, pendingCommitsRef.current - 1);
-            onNotify((e as Error).message, 'error');
-          });
       } catch (e) {
         onNotify((e as Error).message, 'error');
       }

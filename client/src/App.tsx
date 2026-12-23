@@ -16,6 +16,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import { api, getTelegramInitData, getTelegramUserUnsafe, getToken, setToken } from './lib/api';
+import { isSupabaseMode } from './lib/supabaseBackend';
 import { connectSocket, disconnectSocket, getSocket } from './lib/socket';
 import { sound } from './lib/audio';
 import { fmtChips, formatCountdown, GAME_LABELS } from './lib/format';
@@ -125,8 +126,10 @@ export function App() {
     let active = true;
     (async () => {
       try {
-        const cfg = await api.getConfig();
-        if (active) setAppConfig(cfg);
+        const cfgPromise = api.getConfig().then((cfg) => {
+          if (active) setAppConfig(cfg);
+          return cfg;
+        });
 
         // Wait briefly for Telegram WebApp SDK if opened inside Telegram
         let initData = getTelegramInitData();
@@ -138,18 +141,11 @@ export function App() {
         }
 
         if (initData || tgUser) {
-          const auth = await api.authTelegram(initData || 'unsafe');
+          const [auth] = await Promise.all([api.authTelegram(initData || 'unsafe'), cfgPromise]);
           setToken(auth.token);
-          const me = await api.getMe();
-          if (active) {
-            setUser(me.user);
-            setMinesState(me.minesState);
-            setBjState(me.blackjackState);
-            setTowerState(me.towerState);
-            setHiloState(me.hiloState);
-          }
-        } else if (getToken()) {
-          try {
+          if (isSupabaseMode) {
+            if (active) setUser(auth.user);
+          } else {
             const me = await api.getMe();
             if (active) {
               setUser(me.user);
@@ -158,8 +154,22 @@ export function App() {
               setTowerState(me.towerState);
               setHiloState(me.hiloState);
             }
-          } catch {
-            setToken(null);
+          }
+        } else {
+          await cfgPromise;
+          if (getToken()) {
+            try {
+              const me = await api.getMe();
+              if (active) {
+                setUser(me.user);
+                setMinesState(me.minesState);
+                setBjState(me.blackjackState);
+                setTowerState(me.towerState);
+                setHiloState(me.hiloState);
+              }
+            } catch {
+              setToken(null);
+            }
           }
         }
       } catch (e) {
@@ -219,7 +229,7 @@ export function App() {
       setFeed((prev) => [item, ...prev.filter((p) => p.id !== item.id)].slice(0, 45))
     );
     sock.on('chat:message', (msg: ChatMessage) =>
-      setChat((prev) => [...prev.slice(-79), msg])
+      setChat((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-79), msg]))
     );
     sock.on('toast:bigwin', (item: FeedItem) => {
       notify(
@@ -243,13 +253,14 @@ export function App() {
     };
   }, [user?.id, notify]);
 
-  // Announce active game for live friends presence & reset scroll position
+  // Announce active game for live friends presence & reset scroll position (only on game/account change, NOT every balance tick!)
   const stageRef = React.useRef<HTMLElement>(null);
+  const userId = user?.id ?? null;
   useEffect(() => {
     const sock = getSocket();
-    if (sock && user) sock.emit('presence:game', game);
+    if (sock && userId) sock.emit('presence:game', game);
     stageRef.current?.scrollTo({ top: 0 });
-  }, [game, user]);
+  }, [game, userId]);
 
   const loginDev = async (name: string) => {
     const clean = name.trim();

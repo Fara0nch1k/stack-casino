@@ -4,6 +4,8 @@ import { BetControls } from '../components/BetControls';
 import { fmtChips, initials, shortHash } from '../lib/format';
 import { sound } from '../lib/audio';
 import { getSocket } from '../lib/socket';
+import { getSyncedCrashClock } from '../lib/localEngines';
+import { isSupabaseMode } from '../lib/supabaseBackend';
 import type { CrashSnapshot, PublicUser } from '../types';
 
 const GROWTH_RATE = 0.000072;
@@ -130,13 +132,19 @@ export function CrashGame({
         if (phase === 'waiting') {
           mult = 1.0;
         } else if (phase === 'flying') {
-          const tick = tickRef.current;
-          if (tick && tick.roundId === snap.roundId) {
-            elapsedMs = tick.elapsedMs + (Date.now() - tick.localTs);
+          if (isSupabaseMode) {
+            const clk = getSyncedCrashClock();
+            elapsedMs = clk.phase === 'flying' ? clk.elapsedMs : snap.elapsedMs;
+            mult = clk.phase === 'flying' ? Math.max(1.0, Math.exp(GROWTH_RATE * Math.max(0, elapsedMs))) : snap.multiplier;
           } else {
-            elapsedMs = snap.elapsedMs;
+            const tick = tickRef.current;
+            if (tick && tick.roundId === snap.roundId) {
+              elapsedMs = tick.elapsedMs + (Date.now() - tick.localTs);
+            } else {
+              elapsedMs = snap.elapsedMs;
+            }
+            mult = Math.max(1.0, Math.exp(GROWTH_RATE * Math.max(0, elapsedMs)));
           }
-          mult = Math.max(1.0, Math.exp(GROWTH_RATE * Math.max(0, elapsedMs)));
         } else {
           mult = snap.crashPoint ?? snap.multiplier;
           elapsedMs = Math.log(Math.max(1, mult)) / GROWTH_RATE;

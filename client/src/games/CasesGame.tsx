@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Package, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
+import { CLIENT_CASES } from '../lib/localEngines';
+import { getCachedUser, isSupabaseMode } from '../lib/supabaseBackend';
 import { fmtChips, shortHash } from '../lib/format';
 import { sound } from '../lib/audio';
 import type { CaseDefinition, CaseDropDef, CaseId, CaseOpenResult, CaseRarity, PublicUser } from '../types';
@@ -60,22 +62,39 @@ export function CasesGame({
   onNotify: (msg: string, kind?: 'win' | 'gold' | 'error') => void;
   onOpenFair: () => void;
 }) {
-  const [cases, setCases] = useState<CaseDefinition[]>([]);
+  const [cases, setCases] = useState<CaseDefinition[]>(() => (isSupabaseMode ? CLIENT_CASES : []));
   const [selectedId, setSelectedId] = useState<CaseId>('bronze');
   const [opening, setOpening] = useState(false);
-  const [strip, setStrip] = useState<CaseDropDef[]>([]);
+  const [strip, setStrip] = useState<CaseDropDef[]>(() =>
+    isSupabaseMode && CLIENT_CASES[0]
+      ? Array.from({ length: 16 }, (_, i) => CLIENT_CASES[0].drops[i % CLIENT_CASES[0].drops.length])
+      : []
+  );
   const [lastResult, setLastResult] = useState<CaseOpenResult | null>(null);
   const [offsetPx, setOffsetPx] = useState(0);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const timersRef = useRef<number[]>([]);
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
 
   useEffect(() => {
-    api.casesList().then((r) => {
-      setCases(r.cases);
-      const first = r.cases[0];
-      if (first) {
-        setStrip(Array.from({ length: 16 }, (_, i) => first.drops[i % first.drops.length]));
+    if (!isSupabaseMode) {
+      api.casesList().then((r) => {
+        setCases(r.cases);
+        const first = r.cases[0];
+        if (first) {
+          setStrip(Array.from({ length: 16 }, (_, i) => first.drops[i % first.drops.length]));
+        }
+      }).catch(() => {});
+    }
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+      if (isSupabaseMode) {
+        const fresh = getCachedUser();
+        if (fresh) onUserUpdateRef.current(fresh);
       }
-    }).catch(() => {});
+    };
   }, []);
 
   const selectedCase = cases.find((c) => c.id === selectedId) ?? null;
@@ -94,6 +113,9 @@ export function CasesGame({
     setOpening(true);
     setLastResult(null);
     sound.chip();
+    if (isSupabaseMode) {
+      onUserUpdate({ ...user, balance: Math.max(0, user.balance - selectedCase.price) });
+    }
 
     try {
       const r = await api.caseOpen(selectedCase.id);
@@ -113,13 +135,15 @@ export function CasesGame({
       });
 
       // Subtle mechanical ticks as strip decelerates
-      const tickSchedule = [180, 320, 480, 680, 920, 1200, 1520, 1900, 2320, 2800, 3300, 3750];
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+      const tickSchedule = [140, 260, 390, 540, 720, 940, 1180, 1460, 1780, 2140, 2520, 2860];
       tickSchedule.forEach((ms) => {
-        setTimeout(() => sound.tick(), ms);
+        timersRef.current.push(window.setTimeout(() => sound.tick(), ms));
       });
 
-      setTimeout(() => {
-        onUserUpdate(r.user);
+      timersRef.current.push(window.setTimeout(() => {
+        onUserUpdateRef.current(r.user);
         setLastResult(r.result);
         setOpening(false);
         if (r.result.winner.mult >= 4) {
@@ -130,7 +154,7 @@ export function CasesGame({
         } else {
           sound.chip();
         }
-      }, 4250);
+      }, 3150));
     } catch (e) {
       setOpening(false);
       onNotify((e as Error).message, 'error');
@@ -177,7 +201,7 @@ export function CasesGame({
             className="case-strip"
             style={{
               transform: `translateX(${-offsetPx}px)`,
-              transition: opening ? 'transform 4.1s cubic-bezier(0.12, 0.85, 0.18, 1)' : 'none',
+              transition: opening ? 'transform 3.05s cubic-bezier(0.12, 0.85, 0.18, 1)' : 'none',
             }}
           >
             {strip.map((item, idx) => (

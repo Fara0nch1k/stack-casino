@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Crown, ShieldCheck, Zap } from 'lucide-react';
 import { BetControls } from '../components/BetControls';
 import { SlotSymbolSvg } from '../components/Icons';
 import { api } from '../lib/api';
+import { getCachedUser, isSupabaseMode } from '../lib/supabaseBackend';
 import { fmtChips, shortHash } from '../lib/format';
 import { sound } from '../lib/audio';
 import type { PublicUser, SlotSpinResult, SlotSymbol } from '../types';
@@ -58,6 +59,20 @@ export function SlotsGame({
   const [turbo, setTurbo] = useState(false);
   const [showTable, setShowTable] = useState(false);
   const [busy, setBusy] = useState(false);
+  const timersRef = useRef<number[]>([]);
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+      if (isSupabaseMode) {
+        const fresh = getCachedUser();
+        if (fresh) onUserUpdateRef.current(fresh);
+      }
+    };
+  }, []);
 
   const winCellSet = new Set<string>();
   if (lastResult && !spinningReels.some(Boolean)) {
@@ -74,15 +89,19 @@ export function SlotsGame({
     setLastResult(null);
     setSpinningReels([true, true, true, true, true]);
     sound.chip();
+    if (isSupabaseMode) {
+      onUserUpdate({ ...user, balance: Math.max(0, user.balance - bet) });
+    }
 
     try {
       const res = await api.slotsSpin(bet);
-      onUserUpdate(res.user);
 
-      // Stagger reel stops smoothly
-      const base = turbo ? 75 : 170;
+      // Stagger reel stops smoothly & snappily
+      const base = turbo ? 55 : 115;
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
       for (let reel = 0; reel < 5; reel++) {
-        setTimeout(() => {
+        const tid = window.setTimeout(() => {
           setGrid((prev) => {
             const copy = prev.map((c) => [...c]);
             copy[reel] = res.result.grid[reel];
@@ -94,10 +113,12 @@ export function SlotsGame({
             return next;
           });
           sound.tick();
-        }, base * (reel + 1) + 120);
+        }, base * (reel + 1));
+        timersRef.current.push(tid);
       }
 
-      setTimeout(() => {
+      const endId = window.setTimeout(() => {
+        onUserUpdateRef.current(res.user);
         setLastResult(res.result);
         setBusy(false);
         if (res.result.payout > 0) {
@@ -108,7 +129,8 @@ export function SlotsGame({
             sound.win();
           }
         }
-      }, base * 5 + 160);
+      }, base * 5 + 35);
+      timersRef.current.push(endId);
     } catch (e) {
       setSpinningReels([false, false, false, false, false]);
       setBusy(false);
