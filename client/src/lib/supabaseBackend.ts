@@ -66,7 +66,6 @@ const ADMIN_TG_IDS = new Set(
     .map((s) => s.trim())
     .filter(Boolean)
 );
-const ALLOW_DEV = String(import.meta.env.VITE_ALLOW_DEV_AUTH ?? 'false').toLowerCase() === 'true';
 
 export const isSupabaseMode = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
@@ -1009,7 +1008,7 @@ export const supabaseApi = {
   getConfig: async (): Promise<AppConfig> => {
     const eco = await fetchEconomy();
     return {
-      allowDevAuth: ALLOW_DEV,
+      allowDevAuth: true, // Telegram Web fallback only; admin stays strictly locked to verified tgId
       hasTelegramBot: true,
       adminPinEnabled: false,
       ...eco,
@@ -1064,17 +1063,19 @@ export const supabaseApi = {
   },
 
   authDev: async (name: string) => {
-    if (!ALLOW_DEV) throw new Error('Вход без Telegram отключён');
     const clean = name.trim().slice(0, 22);
+    if (clean.length < 2) throw new Error('Минимум 2 символа');
     const key = clean.toLowerCase().replace(/[^a-z0-9а-яё]+/gi, '_') || 'guest';
     const id = `dev_${key}`;
-    const { data: existing } = await sb().from('users').select('*').eq('id', id).maybeSingle();
+    const { data: existing, error: selErr } = await sb().from('users').select('*').eq('id', id).maybeSingle();
+    if (selErr) throw new Error(`Ошибка базы: ${selErr.message}`);
     if (!existing) {
       const eco = await fetchEconomy();
-      await sb().from('users').insert({
+      const { error: insErr } = await sb().from('users').insert({
         id, tg_id: null, username: `@${key}`, display_name: clean, avatar_color: pickColor(key),
         balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
       });
+      if (insErr) throw new Error(`Ошибка создания: ${insErr.message}`);
     }
     currentUserId = id;
     const user = await fetchUser(id);
