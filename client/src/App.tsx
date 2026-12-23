@@ -690,10 +690,10 @@ export function App() {
         {(
           [
             ['lobby', 'Лобби', <Home key="h" size={18} />],
+            ['tournaments', 'Турниры', <Trophy key="t" size={18} />],
             ['crash', 'Crash', <TrendingUp key="c" size={18} />],
             ['roulette', 'Рулетка', <CircleDot key="r" size={18} />],
             ['duels', 'Дуэли', <Swords key="d" size={18} />],
-            ['mines', 'Сапёр', <Bomb key="m" size={18} />],
           ] as const
         ).map(([id, label, icon]) => (
           <button
