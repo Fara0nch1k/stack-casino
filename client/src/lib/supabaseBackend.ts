@@ -1017,23 +1017,46 @@ export const supabaseApi = {
   },
 
   authTelegram: async () => {
-    const tgUser = window.Telegram?.WebApp?.initDataUnsafe?.user;
-    if (!tgUser?.id) throw new Error('Откройте приложение внутри Telegram');
+    let tgUser = window.Telegram?.WebApp?.initDataUnsafe?.user ?? null;
+    if (!tgUser?.id) {
+      // Fallback: parse user straight from initData or URL hash #tgWebAppData=...
+      try {
+        const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
+        const raw =
+          window.Telegram?.WebApp?.initData ||
+          new URLSearchParams(hash).get('tgWebAppData') ||
+          new URLSearchParams(window.location.search).get('tgWebAppData') ||
+          '';
+        if (raw) {
+          const uStr = new URLSearchParams(raw).get('user');
+          if (uStr) {
+            const parsed = JSON.parse(uStr) as { id?: number; first_name?: string; last_name?: string; username?: string };
+            if (parsed?.id) tgUser = { id: parsed.id, first_name: parsed.first_name, last_name: parsed.last_name, username: parsed.username };
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!tgUser?.id) throw new Error('Telegram не передал профиль пользователя. Откройте бота через кнопку «Лудить» заново.');
     const tgId = String(tgUser.id);
     const displayName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ').trim() || tgUser.username || `Игрок ${tgId.slice(-4)}`;
     const username = tgUser.username ? `@${tgUser.username}` : `id${tgId.slice(-5)}`;
-    const { data: existing } = await sb().from('users').select('*').eq('tg_id', tgId).maybeSingle();
+    const { data: existing, error: selErr } = await sb().from('users').select('*').eq('tg_id', tgId).maybeSingle();
+    if (selErr) throw new Error(`Ошибка базы: ${selErr.message}`);
     let id: string;
     if (existing) {
       id = String(existing.id);
-      await sb().from('users').update({ username, display_name: displayName, last_seen_at: Date.now() }).eq('id', id);
+      const { error: updErr } = await sb().from('users').update({ username, display_name: displayName, last_seen_at: Date.now() }).eq('id', id);
+      if (updErr) throw new Error(`Ошибка обновления: ${updErr.message}`);
     } else {
       id = uid('u');
       const eco = await fetchEconomy();
-      await sb().from('users').insert({
+      const { error: insErr } = await sb().from('users').insert({
         id, tg_id: tgId, username, display_name: displayName, avatar_color: pickColor(tgId),
         balance: eco.startingBalance, last_seen_at: Date.now(), created_at: Date.now(),
       });
+      if (insErr) throw new Error(`Ошибка создания профиля: ${insErr.message}`);
     }
     currentUserId = id;
     const user = await fetchUser(id);
