@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: stack-casino-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "3001"
+      - key: DB_PATH
+        value: /tmp/casino.db
+      - key: ALLOW_DEV_AUTH
+        value: "false"
+      - key: BOT_TOKEN
+        sync: false
+      - key: WEBAPP_URL
+        sync: false
+      - key: ADMIN_TG_IDS
+        sync: false
+      - key: GROUP_CHAT_ID
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
