@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowUpRight } from 'lucide-react';
+import { ArrowUpRight, Trophy } from 'lucide-react';
 import { fmtChips } from '../lib/format';
 import type { CrashSnapshot, DuelRoom, GameId, OnlinePlayer, PublicUser, RouletteSnapshot } from '../types';
 
@@ -440,6 +440,15 @@ export function LobbyView({
               {Math.max(1, online.length)}
             </div>
           </div>
+          <button
+            type="button"
+            className="btn-gold"
+            style={{ width: 'auto', padding: '10px 16px', fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 7, alignSelf: 'stretch' }}
+            onClick={() => onSelectGame('tournaments')}
+          >
+            <Trophy size={15} />
+            Турниры
+          </button>
         </div>
       </section>
 
