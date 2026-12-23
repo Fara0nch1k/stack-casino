@@ -15,7 +15,7 @@ import {
   Triangle,
   Trophy,
 } from 'lucide-react';
-import { api, getTelegramInitData, getToken, setToken } from './lib/api';
+import { api, getTelegramInitData, getTelegramUserUnsafe, getToken, setToken } from './lib/api';
 import { connectSocket, disconnectSocket, getSocket } from './lib/socket';
 import { sound } from './lib/audio';
 import { fmtChips, formatCountdown, GAME_LABELS } from './lib/format';
@@ -128,9 +128,17 @@ export function App() {
         const cfg = await api.getConfig();
         if (active) setAppConfig(cfg);
 
-        const initData = getTelegramInitData();
-        if (initData) {
-          const auth = await api.authTelegram(initData);
+        // Wait briefly for Telegram WebApp SDK if opened inside Telegram
+        let initData = getTelegramInitData();
+        let tgUser = getTelegramUserUnsafe();
+        for (let i = 0; i < 6 && !initData && !tgUser; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          initData = getTelegramInitData();
+          tgUser = getTelegramUserUnsafe();
+        }
+
+        if (initData || tgUser) {
+          const auth = await api.authTelegram(initData || 'unsafe');
           setToken(auth.token);
           const me = await api.getMe();
           if (active) {
@@ -348,9 +356,25 @@ export function App() {
               </form>
             </>
           ) : (
-            <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: 0 }}>
-              Откройте это приложение внутри Telegram-бота, чтобы войти под своим аккаунтом.
-            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: 0, lineHeight: 1.5 }}>
+                {authError
+                  ? 'Не удалось автоматически войти через Telegram:'
+                  : 'Откройте это приложение внутри Telegram-бота, чтобы войти под своим аккаунтом.'}
+              </p>
+              {authError && (
+                <div style={{ color: 'var(--danger-bright)', fontSize: 12, padding: '8px 10px', borderRadius: 8, background: 'var(--danger-dim)', border: '1px solid rgba(225,29,72,0.35)' }}>
+                  {authError}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => window.location.reload()}
+              >
+                Повторить вход
+              </button>
+            </div>
           )}
         </div>
       </div>
