@@ -360,12 +360,35 @@ function bindLifecycleFlush() {
   lifecycleListenersBound = true;
   const onLeave = () => {
     if (hasPendingWork()) void flushPendingWrites();
+    presenceActive = false;
+    untrackPresence();
+  };
+  const onReturn = () => {
+    if (document.visibilityState === 'hidden') return;
+    presenceActive = true;
+    lastInteractionAt = Date.now();
+    trackPresence();
+  };
+  const onInteract = () => {
+    const now = Date.now();
+    if (now - lastInteractionAt < 10_000 && isPresenceTracked) return;
+    lastInteractionAt = now;
+    if (!isPresenceTracked && presenceActive && document.visibilityState === 'visible') {
+      trackPresence();
+    }
   };
   window.addEventListener('pagehide', onLeave);
   window.addEventListener('beforeunload', onLeave);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') onLeave();
+    else onReturn();
   });
+  window.addEventListener('pointerdown', onInteract, { passive: true });
+  window.addEventListener('keydown', onInteract, { passive: true });
+  window.addEventListener('touchstart', onInteract, { passive: true });
+  // Telegram Mini App v8+ fires deactivated/activated when minimized to the tab bar
+  window.Telegram?.WebApp?.onEvent?.('deactivated', onLeave);
+  window.Telegram?.WebApp?.onEvent?.('activated', onReturn);
 }
 
 function requireActiveUser(): PublicUser {
@@ -959,6 +982,15 @@ let dbChannel: RealtimeChannel | null = null;
 let broadcastChannel: RealtimeChannel | null = null;
 let presenceChannel: RealtimeChannel | null = null;
 let syncTimer: number | null = null;
+let presenceHeartbeatTimer: number | null = null;
+
+// Active presence state (prevents ghost "online" in minimized/idle Telegram tabs)
+const IDLE_OFFLINE_MS = 180_000; // 3 min without interaction -> offline
+const BEAT_STALE_MS = 75_000;    // 25s heartbeat; drop stale entries after 75s locally (clock-skew safe)
+let presenceActive = true;
+let isPresenceTracked = false;
+let lastInteractionAt = Date.now();
+const remotePresenceBeat = new Map<string, { beat: number; seenAt: number }>();
 
 function localEmit(event: string, ...args: unknown[]) {
   listeners.get(event)?.forEach((fn) => fn(...args));
@@ -1043,8 +1075,43 @@ async function loadRouletteBets(roundId: number): Promise<void> {
   localEmit('roulette:state', buildRouletteSnapshot());
 }
 
+function getOnlinePlayers(): OnlinePlayer[] {
+  if (!presenceChannel) return [];
+  const state = presenceChannel.presenceState<OnlinePlayer & { beat?: number }>();
+  const now = Date.now();
+  const byId = new Map<string, OnlinePlayer>();
+  for (const entries of Object.values(state)) {
+    for (const p of entries) {
+      if (!p?.id) continue;
+      if (typeof p.beat === 'number') {
+        const prev = remotePresenceBeat.get(p.id);
+        if (!prev || prev.beat !== p.beat) {
+          remotePresenceBeat.set(p.id, { beat: p.beat, seenAt: now });
+        } else if (p.id !== currentUserId && now - prev.seenAt > BEAT_STALE_MS) {
+          continue;
+        }
+      }
+      byId.set(p.id, {
+        id: p.id,
+        displayName: p.displayName,
+        username: p.username,
+        avatarColor: p.avatarColor,
+        balance: p.balance,
+        currentGame: p.currentGame,
+      });
+    }
+  }
+  for (const id of remotePresenceBeat.keys()) {
+    if (!byId.has(id)) remotePresenceBeat.delete(id);
+  }
+  return [...byId.values()];
+}
+
 function trackPresence() {
   if (!presenceChannel || !currentUserCache) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (!presenceActive || Date.now() - lastInteractionAt >= IDLE_OFFLINE_MS) return;
+  isPresenceTracked = true;
   void presenceChannel.track({
     id: currentUserCache.id,
     displayName: currentUserCache.displayName,
@@ -1052,7 +1119,14 @@ function trackPresence() {
     avatarColor: currentUserCache.avatarColor,
     balance: currentUserCache.balance,
     currentGame,
+    beat: Math.floor(Date.now() / 1000),
   });
+}
+
+function untrackPresence() {
+  if (!isPresenceTracked && !presenceChannel) return;
+  isPresenceTracked = false;
+  void presenceChannel?.untrack();
 }
 
 // Pure RAM clock tick (ZERO HTTP requests per second!)
@@ -1185,6 +1259,11 @@ function runSyncedClockTick() {
     if (t.status === 'running' && t.endsAt && now >= t.endsAt) {
       void finishTournament(t.id);
     }
+  }
+
+  // Drop self to offline after idle timeout
+  if (isPresenceTracked && now - lastInteractionAt >= IDLE_OFFLINE_MS) {
+    untrackPresence();
   }
 }
 
@@ -1675,15 +1754,24 @@ export function connectSupabaseSocket() {
     .subscribe();
 
   presenceChannel = sb().channel('stack:presence', { config: { presence: { key: currentUserId ?? 'anon' } } });
+  presenceActive = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  lastInteractionAt = Date.now();
+  const emitPresence = () => localEmit('presence:update', getOnlinePlayers());
   presenceChannel
-    .on('presence', { event: 'sync' }, () => {
-      const state = presenceChannel!.presenceState<OnlinePlayer>();
-      const list = Object.values(state).flat().filter((p) => Boolean(p?.id));
-      localEmit('presence:update', list);
-    })
+    .on('presence', { event: 'sync' }, emitPresence)
+    .on('presence', { event: 'join' }, emitPresence)
+    .on('presence', { event: 'leave' }, emitPresence)
     .subscribe((status) => {
       if (status === 'SUBSCRIBED') trackPresence();
     });
+
+  if (presenceHeartbeatTimer) window.clearInterval(presenceHeartbeatTimer);
+  presenceHeartbeatTimer = window.setInterval(() => {
+    if (isPresenceTracked && presenceActive && document.visibilityState === 'visible') {
+      trackPresence();
+    }
+    emitPresence();
+  }, 25_000);
 
   // Pure RAM clock tick every 300ms (0 network requests!)
   syncTimer = window.setInterval(runSyncedClockTick, 300);
@@ -1693,12 +1781,15 @@ export function connectSupabaseSocket() {
 
 export function disconnectSupabaseSocket() {
   if (hasPendingWork()) void flushPendingWrites();
+  untrackPresence();
   if (dbChannel) void sb().removeChannel(dbChannel);
   if (broadcastChannel) void sb().removeChannel(broadcastChannel);
   if (presenceChannel) void sb().removeChannel(presenceChannel);
   if (syncTimer) window.clearInterval(syncTimer);
+  if (presenceHeartbeatTimer) window.clearInterval(presenceHeartbeatTimer);
   dbChannel = broadcastChannel = presenceChannel = null;
-  syncTimer = null;
+  syncTimer = presenceHeartbeatTimer = null;
+  remotePresenceBeat.clear();
 }
 
 // ---------- API Adapter (0ms optimistic instant & turn-based games!) ----------
@@ -2290,8 +2381,7 @@ export const supabaseApi = {
       sb().from('admin_logs').select('*').order('created_at', { ascending: false }).limit(40),
     ]);
     const users = (usersRes.data ?? []).map((r) => mapUserRowSync(r as Record<string, unknown>));
-    const onlineState = presenceChannel?.presenceState<OnlinePlayer>() ?? {};
-    const onlineIds = [...new Set(Object.values(onlineState).flat().map((p) => p.id))];
+    const onlineIds = getOnlinePlayers().map((p) => p.id);
     const logs: AdminLogEntry[] = (logsRes.data ?? []).map((l) => ({
       id: String(l.id), actor: String(l.actor), action: String(l.action),
       target: String(l.target), details: String(l.details), createdAt: Number(l.created_at),
@@ -2345,7 +2435,7 @@ export const supabaseApi = {
     await flushPendingWrites();
     const amt = Math.round(amount);
     const { data: users } = await sb().from('users').select('id');
-    const onlineIds = new Set(Object.values(presenceChannel?.presenceState<OnlinePlayer>() ?? {}).flat().map((p) => p.id));
+    const onlineIds = new Set(getOnlinePlayers().map((p) => p.id));
     const targets = (users ?? []).filter((u) => scope === 'all' || onlineIds.has(String(u.id)));
     await Promise.all(
       targets.map(async (t) => {
