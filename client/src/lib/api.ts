@@ -26,9 +26,17 @@ import type {
   WheelSpinResult,
   ChatMessage,
 } from '../types';
+import { isSupabaseMode, supabaseApi } from './supabaseBackend';
 
 const TOKEN_KEY = 'stack_session_token';
 const ADMIN_TOKEN_KEY = 'stack_admin_token';
+
+let sessionToken: string | null = null;
+try {
+  sessionToken = localStorage.getItem(TOKEN_KEY);
+} catch {
+  sessionToken = null;
+}
 
 let adminToken: string | null = null;
 try {
@@ -49,13 +57,6 @@ export function setAdminToken(token: string | null): void {
   } catch {
     // ignore
   }
-}
-
-let sessionToken: string | null = null;
-try {
-  sessionToken = localStorage.getItem(TOKEN_KEY);
-} catch {
-  sessionToken = null;
 }
 
 export function getToken(): string | null {
@@ -94,7 +95,7 @@ async function req<T>(path: string, options: RequestInit = {}): Promise<T> {
   return data;
 }
 
-export const api = {
+const restApi = {
   getConfig: () => req<AppConfig>('/api/config'),
   authTelegram: (initData: string) =>
     req<{ token: string; user: PublicUser }>('/api/auth/telegram', {
@@ -129,165 +130,81 @@ export const api = {
   getChat: () => req<{ messages: ChatMessage[] }>('/api/chat'),
   getFair: () => req<{ records: FairRecord[] }>('/api/fair'),
 
-  // Mines
   minesState: () => req<MinesState>('/api/mines/state'),
   minesStart: (bet: number, minesCount: number) =>
-    req<{ state: MinesState; user: PublicUser }>('/api/mines/start', {
-      method: 'POST',
-      body: JSON.stringify({ bet, minesCount }),
-    }),
+    req<{ state: MinesState; user: PublicUser }>('/api/mines/start', { method: 'POST', body: JSON.stringify({ bet, minesCount }) }),
   minesReveal: (tileIndex: number) =>
-    req<{ state: MinesState; hitMine: boolean; user?: PublicUser }>('/api/mines/reveal', {
-      method: 'POST',
-      body: JSON.stringify({ tileIndex }),
-    }),
-  minesCashout: () =>
-    req<{ state: MinesState; user: PublicUser }>('/api/mines/cashout', { method: 'POST' }),
+    req<{ state: MinesState; hitMine: boolean; user?: PublicUser }>('/api/mines/reveal', { method: 'POST', body: JSON.stringify({ tileIndex }) }),
+  minesCashout: () => req<{ state: MinesState; user: PublicUser }>('/api/mines/cashout', { method: 'POST' }),
 
-  // Plinko
   plinkoDrop: (bet: number, rows: PlinkoRows, risk: PlinkoRisk) =>
-    req<{ result: PlinkoDropResult; user: PublicUser }>('/api/plinko/drop', {
-      method: 'POST',
-      body: JSON.stringify({ bet, rows, risk }),
-    }),
+    req<{ result: PlinkoDropResult; user: PublicUser }>('/api/plinko/drop', { method: 'POST', body: JSON.stringify({ bet, rows, risk }) }),
 
-  // Blackjack
   bjState: () => req<BlackjackState>('/api/blackjack/state'),
-  bjDeal: (bet: number) =>
-    req<{ state: BlackjackState; user: PublicUser }>('/api/blackjack/deal', {
-      method: 'POST',
-      body: JSON.stringify({ bet }),
-    }),
+  bjDeal: (bet: number) => req<{ state: BlackjackState; user: PublicUser }>('/api/blackjack/deal', { method: 'POST', body: JSON.stringify({ bet }) }),
   bjHit: () => req<{ state: BlackjackState; user?: PublicUser }>('/api/blackjack/hit', { method: 'POST' }),
   bjStand: () => req<{ state: BlackjackState; user: PublicUser }>('/api/blackjack/stand', { method: 'POST' }),
   bjDouble: () => req<{ state: BlackjackState; user: PublicUser }>('/api/blackjack/double', { method: 'POST' }),
 
-  // Slots
-  slotsSpin: (bet: number) =>
-    req<{ result: SlotSpinResult; user: PublicUser }>('/api/slots/spin', {
-      method: 'POST',
-      body: JSON.stringify({ bet }),
-    }),
-
-  // Dice
+  slotsSpin: (bet: number) => req<{ result: SlotSpinResult; user: PublicUser }>('/api/slots/spin', { method: 'POST', body: JSON.stringify({ bet }) }),
   diceRoll: (bet: number, target: number, direction: 'over' | 'under') =>
-    req<{ result: DiceRollResult; user: PublicUser }>('/api/dice/roll', {
-      method: 'POST',
-      body: JSON.stringify({ bet, target, direction }),
-    }),
+    req<{ result: DiceRollResult; user: PublicUser }>('/api/dice/roll', { method: 'POST', body: JSON.stringify({ bet, target, direction }) }),
 
-  // Tower
   towerState: () => req<TowerState>('/api/tower/state'),
   towerStart: (bet: number, difficulty: TowerDifficulty) =>
-    req<{ state: TowerState; user: PublicUser }>('/api/tower/start', {
-      method: 'POST',
-      body: JSON.stringify({ bet, difficulty }),
-    }),
-  towerPick: (col: number) =>
-    req<{ state: TowerState; hitTrap: boolean; user?: PublicUser }>('/api/tower/pick', {
-      method: 'POST',
-      body: JSON.stringify({ col }),
-    }),
-  towerCashout: () =>
-    req<{ state: TowerState; user: PublicUser }>('/api/tower/cashout', { method: 'POST' }),
+    req<{ state: TowerState; user: PublicUser }>('/api/tower/start', { method: 'POST', body: JSON.stringify({ bet, difficulty }) }),
+  towerPick: (col: number) => req<{ state: TowerState; hitTrap: boolean; user?: PublicUser }>('/api/tower/pick', { method: 'POST', body: JSON.stringify({ col }) }),
+  towerCashout: () => req<{ state: TowerState; user: PublicUser }>('/api/tower/cashout', { method: 'POST' }),
 
-  // Wheel
   wheelSpin: (bet: number, segments: WheelSegments, risk: WheelRisk) =>
-    req<{ result: WheelSpinResult; user: PublicUser }>('/api/wheel/spin', {
-      method: 'POST',
-      body: JSON.stringify({ bet, segments, risk }),
-    }),
+    req<{ result: WheelSpinResult; user: PublicUser }>('/api/wheel/spin', { method: 'POST', body: JSON.stringify({ bet, segments, risk }) }),
 
-  // Hi-Lo
   hiloState: () => req<HiLoState>('/api/hilo/state'),
-  hiloStart: (bet: number) =>
-    req<{ state: HiLoState; user: PublicUser }>('/api/hilo/start', {
-      method: 'POST',
-      body: JSON.stringify({ bet }),
-    }),
-  hiloGuess: (choice: 'higher' | 'lower') =>
-    req<{ state: HiLoState; won: boolean; user?: PublicUser }>('/api/hilo/guess', {
-      method: 'POST',
-      body: JSON.stringify({ choice }),
-    }),
+  hiloStart: (bet: number) => req<{ state: HiLoState; user: PublicUser }>('/api/hilo/start', { method: 'POST', body: JSON.stringify({ bet }) }),
+  hiloGuess: (choice: 'higher' | 'lower') => req<{ state: HiLoState; won: boolean; user?: PublicUser }>('/api/hilo/guess', { method: 'POST', body: JSON.stringify({ choice }) }),
   hiloSkip: () => req<{ state: HiLoState }>('/api/hilo/skip', { method: 'POST' }),
-  hiloCashout: () =>
-    req<{ state: HiLoState; user: PublicUser }>('/api/hilo/cashout', { method: 'POST' }),
+  hiloCashout: () => req<{ state: HiLoState; user: PublicUser }>('/api/hilo/cashout', { method: 'POST' }),
 
-  // Cases
   casesList: () => req<{ cases: CaseDefinition[] }>('/api/cases/list'),
-  caseOpen: (caseId: CaseId) =>
-    req<{ result: CaseOpenResult; user: PublicUser }>('/api/cases/open', {
-      method: 'POST',
-      body: JSON.stringify({ caseId }),
-    }),
-
-  // Keno
+  caseOpen: (caseId: CaseId) => req<{ result: CaseOpenResult; user: PublicUser }>('/api/cases/open', { method: 'POST', body: JSON.stringify({ caseId }) }),
   kenoPlay: (bet: number, picks: number[], risk: KenoRisk) =>
-    req<{ result: KenoResult; user: PublicUser }>('/api/keno/play', {
-      method: 'POST',
-      body: JSON.stringify({ bet, picks, risk }),
-    }),
+    req<{ result: KenoResult; user: PublicUser }>('/api/keno/play', { method: 'POST', body: JSON.stringify({ bet, picks, risk }) }),
 
-  // Tournaments
   getTournaments: () => req<{ tournaments: TournamentView[] }>('/api/tournaments'),
   createTournament: (data: { title?: string; durationMin: number; startBank: number; buyIn?: number }) =>
-    req<{ tournament: TournamentView }>('/api/tournaments/create', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-  joinTournament: (id: string) =>
-    req<{ ok: true }>(`/api/tournaments/${id}/join`, { method: 'POST' }),
-  leaveTournament: (id: string) =>
-    req<{ ok: true }>(`/api/tournaments/${id}/leave`, { method: 'POST' }),
-  startTournament: (id: string) =>
-    req<{ ok: true }>(`/api/tournaments/${id}/start`, { method: 'POST' }),
-  cancelTournament: (id: string) =>
-    req<{ ok: true }>(`/api/tournaments/${id}/cancel`, { method: 'POST' }),
+    req<{ tournament: TournamentView }>('/api/tournaments/create', { method: 'POST', body: JSON.stringify(data) }),
+  joinTournament: (id: string) => req<{ ok: true }>(`/api/tournaments/${id}/join`, { method: 'POST' }),
+  leaveTournament: (id: string) => req<{ ok: true }>(`/api/tournaments/${id}/leave`, { method: 'POST' }),
+  startTournament: (id: string) => req<{ ok: true }>(`/api/tournaments/${id}/start`, { method: 'POST' }),
+  cancelTournament: (id: string) => req<{ ok: true }>(`/api/tournaments/${id}/cancel`, { method: 'POST' }),
   switchTournamentWallet: (tournamentId: string | null) =>
-    req<{ user: PublicUser }>('/api/tournaments/wallet', {
-      method: 'POST',
-      body: JSON.stringify({ tournamentId }),
-    }),
+    req<{ user: PublicUser }>('/api/tournaments/wallet', { method: 'POST', body: JSON.stringify({ tournamentId }) }),
 
-  // Admin
-  adminLogin: (pin: string) =>
-    req<{ token: string }>('/api/admin/login', {
-      method: 'POST',
-      body: JSON.stringify({ pin }),
-    }),
+  adminLogin: (pin: string) => req<{ token: string }>('/api/admin/login', { method: 'POST', body: JSON.stringify({ pin }) }),
   adminOverview: () => req<AdminOverview>('/api/admin/overview'),
   adminBalance: (userId: string, mode: 'add' | 'sub' | 'set', amount: number, note?: string) =>
-    req<{ user: PublicUser }>(`/api/admin/users/${userId}/balance`, {
-      method: 'POST',
-      body: JSON.stringify({ mode, amount, note }),
-    }),
-  adminResetUser: (userId: string) =>
-    req<{ user: PublicUser }>(`/api/admin/users/${userId}/reset`, { method: 'POST' }),
+    req<{ user: PublicUser }>(`/api/admin/users/${userId}/balance`, { method: 'POST', body: JSON.stringify({ mode, amount, note }) }),
+  adminResetUser: (userId: string) => req<{ user: PublicUser }>(`/api/admin/users/${userId}/reset`, { method: 'POST' }),
   adminSetFlags: (userId: string, flags: { banned?: boolean; muted?: boolean }) =>
-    req<{ user: PublicUser }>(`/api/admin/users/${userId}/flags`, {
-      method: 'POST',
-      body: JSON.stringify(flags),
-    }),
+    req<{ user: PublicUser }>(`/api/admin/users/${userId}/flags`, { method: 'POST', body: JSON.stringify(flags) }),
   adminRain: (amount: number, scope: 'all' | 'online', note?: string) =>
-    req<{ ok: true; count: number }>('/api/admin/rain', {
-      method: 'POST',
-      body: JSON.stringify({ amount, scope, note }),
-    }),
+    req<{ ok: true; count: number }>('/api/admin/rain', { method: 'POST', body: JSON.stringify({ amount, scope, note }) }),
   adminAnnounce: (text: string, sendTelegram: boolean) =>
-    req<{ ok: true }>('/api/admin/announce', {
-      method: 'POST',
-      body: JSON.stringify({ text, sendTelegram }),
-    }),
+    req<{ ok: true }>('/api/admin/announce', { method: 'POST', body: JSON.stringify({ text, sendTelegram }) }),
   adminClearChat: () => req<{ ok: true }>('/api/admin/chat/clear', { method: 'POST' }),
   adminSaveEconomy: (patch: Partial<EconomySettings>) =>
-    req<{ economy: EconomySettings }>('/api/admin/economy', {
-      method: 'POST',
-      body: JSON.stringify(patch),
-    }),
+    req<{ economy: EconomySettings }>('/api/admin/economy', { method: 'POST', body: JSON.stringify(patch) }),
   adminTournamentAction: (id: string, action: 'start' | 'finish' | 'cancel') =>
-    req<{ ok: true }>(`/api/admin/tournaments/${id}/action`, {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    }),
+    req<{ ok: true }>(`/api/admin/tournaments/${id}/action`, { method: 'POST', body: JSON.stringify({ action }) }),
 };
+
+export const api = isSupabaseMode
+  ? {
+      ...restApi,
+      ...supabaseApi,
+      getMe: () => supabaseApi.getMe(sessionToken),
+      adminLogin: async () => {
+        throw new Error('Вход в админ-панель только по Telegram ID владельца');
+      },
+    }
+  : restApi;
