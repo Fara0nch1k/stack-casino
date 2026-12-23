@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ShieldCheck, Triangle } from 'lucide-react';
 import { BetControls } from '../components/BetControls';
 import { api } from '../lib/api';
+import { isSupabaseMode, plinkoDropInstant } from '../lib/supabaseBackend';
 import { fmtChips } from '../lib/format';
 import { sound } from '../lib/audio';
 import { getSocket } from '../lib/socket';
@@ -63,8 +64,12 @@ export function PlinkoGame({
   const bucketBounceRef = useRef<Map<number, number>>(new Map());
   const rowsRef = useRef<PlinkoRows>(rows);
   const riskRef = useRef<PlinkoRisk>(risk);
+  const userRef = useRef(user);
+  const lastLaunchRef = useRef(0);
+  const pendingCommitsRef = useRef(0);
   rowsRef.current = rows;
   riskRef.current = risk;
+  userRef.current = user;
 
   // Listen for friends' live ball drops too!
   useEffect(() => {
@@ -191,6 +196,7 @@ export function PlinkoGame({
         const b = balls[i];
         const totalMs = b.result.rows * b.stepMs;
         const elapsed = now - b.startAt;
+        if (elapsed < 0) continue;
         const progress = elapsed / b.stepMs;
 
         if (elapsed >= totalMs + 160) {
@@ -285,22 +291,73 @@ export function PlinkoGame({
     };
   }, []);
 
-  const drop = async () => {
-    if (bet < 10 || bet > user.balance) return;
-    try {
-      const r = await api.plinkoDrop(bet, rows, risk);
-      onUserUpdate(r.user);
-      ballsRef.current.push({
-        result: r.result,
-        startAt: performance.now(),
-        isMine: true,
-        lastStep: -1,
-        stepMs: rows === 16 ? 105 : rows === 12 ? 125 : 150,
-      });
-      sound.chip();
-    } catch (e) {
-      onNotify((e as Error).message, 'error');
+  const drop = () => {
+    const curUser = userRef.current;
+    if (bet < 10 || bet > curUser.balance) {
+      if (bet > curUser.balance) onNotify('Недостаточно фишек', 'error');
+      return;
     }
+
+    const stepMs = rows === 16 ? 95 : rows === 12 ? 112 : 132;
+    const nowPerf = performance.now();
+    // Tiny stagger if spamming rapid clicks so balls cascade cleanly instead of overlapping
+    const launchAt = Math.max(nowPerf, lastLaunchRef.current + 38);
+    lastLaunchRef.current = launchAt;
+
+    if (isSupabaseMode) {
+      try {
+        const { result, commit } = plinkoDropInstant(bet, rows, risk);
+        // Optimistic immediate balance deduction so spam clicks feel razor-sharp
+        const nextBalance = Math.max(0, curUser.balance - bet);
+        const optimisticUser = { ...curUser, balance: nextBalance };
+        userRef.current = optimisticUser;
+        onUserUpdate(optimisticUser);
+        ballsRef.current.push({
+          result,
+          startAt: launchAt,
+          isMine: true,
+          lastStep: -1,
+          stepMs,
+        });
+        sound.chip();
+
+        pendingCommitsRef.current += 1;
+        void commit
+          .then((freshUser) => {
+            pendingCommitsRef.current = Math.max(0, pendingCommitsRef.current - 1);
+            if (pendingCommitsRef.current === 0) {
+              userRef.current = freshUser;
+              onUserUpdate(freshUser);
+            }
+          })
+          .catch((e) => {
+            pendingCommitsRef.current = Math.max(0, pendingCommitsRef.current - 1);
+            onNotify((e as Error).message, 'error');
+          });
+      } catch (e) {
+        onNotify((e as Error).message, 'error');
+      }
+      return;
+    }
+
+    // REST server mode (localhost:3001)
+    void api
+      .plinkoDrop(bet, rows, risk)
+      .then((r) => {
+        userRef.current = r.user;
+        onUserUpdate(r.user);
+        ballsRef.current.push({
+          result: r.result,
+          startAt: performance.now(),
+          isMine: true,
+          lastStep: -1,
+          stepMs,
+        });
+        sound.chip();
+      })
+      .catch((e) => {
+        onNotify((e as Error).message, 'error');
+      });
   };
 
   return (
