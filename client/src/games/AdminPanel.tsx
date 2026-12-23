@@ -40,15 +40,21 @@ export function AdminPanel({
 
   const load = useCallback(async () => {
     try {
+      setAuthErr('');
       const ov = await api.adminOverview();
       setData(ov);
       setEcoDraft(ov.economy);
       setUnlocked(true);
-    } catch {
-      setAdminToken(null);
-      setUnlocked(false);
+    } catch (e) {
+      if (me.isAdmin) {
+        // Never drop verified Telegram owner back to a dead PIN prompt
+        setAuthErr((e as Error).message || 'Не удалось загрузить панель');
+      } else {
+        setAdminToken(null);
+        setUnlocked(false);
+      }
     }
-  }, []);
+  }, [me.isAdmin]);
 
   useEffect(() => {
     if (unlocked) void load();
@@ -213,17 +219,19 @@ export function AdminPanel({
             Панель администратора
           </div>
           <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ padding: '5px 10px', fontSize: 11.5 }}
-              onClick={() => {
-                setAdminToken(null);
-                setUnlocked(false);
-              }}
-            >
-              Заблокировать
-            </button>
+            {!me.isAdmin && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '5px 10px', fontSize: 11.5 }}
+                onClick={() => {
+                  setAdminToken(null);
+                  setUnlocked(false);
+                }}
+              >
+                Заблокировать
+              </button>
+            )}
             <button type="button" className="icon-btn" onClick={onClose}>
               <X size={16} />
             </button>
@@ -231,6 +239,27 @@ export function AdminPanel({
         </div>
 
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {authErr && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: 'var(--danger-dim)',
+                border: '1px solid rgba(225,29,72,0.4)',
+                color: 'var(--danger-bright)',
+                fontSize: 12.5,
+              }}
+            >
+              <span>{authErr}</span>
+              <button type="button" className="preset-btn" onClick={() => void load()}>
+                Повторить
+              </button>
+            </div>
+          )}
           {/* Summary Stats */}
           {data && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8 }}>
