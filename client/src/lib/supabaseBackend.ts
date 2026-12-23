@@ -112,6 +112,54 @@ let hiloMem: {
   status: 'playing' | 'won' | 'lost'; payout: number; seed: string; hash: string;
 } | null = null;
 
+// Serialized background queue for rapid Plinko waterfall drops
+let plinkoCommitChain: Promise<void> = Promise.resolve();
+let pendingPlinkoReserve = 0;
+
+export function plinkoDropInstant(bet: number, rows: PlinkoRows, risk: PlinkoRisk) {
+  if (!currentUserId || !currentUserCache) throw new Error('Требуется вход');
+  if (currentUserCache.isBanned) throw new Error('Аккаунт заблокирован');
+  const amt = Math.round(bet);
+  if (amt < 10 || amt > currentUserCache.balance - pendingPlinkoReserve) {
+    throw new Error('Недостаточно фишек');
+  }
+  const uSnap = { ...currentUserCache };
+  const result = rollPlinkoResult(uSnap, amt, rows, risk);
+  pendingPlinkoReserve += amt;
+  broadcastEvent('plinko:drop', result);
+
+  const commit = new Promise<PublicUser>((resolve, reject) => {
+    plinkoCommitChain = plinkoCommitChain
+      .then(async () => {
+        try {
+          await debit(uSnap.id, amt);
+          const uAfter = await settleBet({
+            user: uSnap,
+            game: 'plinko',
+            bet: result.bet,
+            payout: result.payout,
+            multiplier: result.multiplier,
+            meta: `${rows}р • ${risk}`,
+            creditPayout: true,
+            seed: result.serverSeed,
+            hash: result.serverSeedHash,
+            roundRef: result.id,
+          });
+          resolve(uAfter);
+        } catch (err) {
+          reject(err);
+        } finally {
+          pendingPlinkoReserve = Math.max(0, pendingPlinkoReserve - amt);
+        }
+      })
+      .catch(() => {
+        pendingPlinkoReserve = Math.max(0, pendingPlinkoReserve - amt);
+      });
+  });
+
+  return { result, commit };
+}
+
 // Track settled rounds so we never double-pay on client ticks
 const settledCrashRounds = new Set<number>();
 const settledRouletteRounds = new Set<number>();
@@ -1202,14 +1250,11 @@ export const supabaseApi = {
     return { state: getMinesState(), user: u };
   },
 
-  // Plinko
+  // Plinko (kept compatible + instant queue path)
   plinkoDrop: async (bet: number, rows: PlinkoRows, risk: PlinkoRisk) => {
-    await debit(currentUserId!, bet);
-    const u0 = await fetchUser(currentUserId!);
-    const result = rollPlinkoResult(u0, Math.round(bet), rows, risk);
-    const u = await settleBet({ user: u0, game: 'plinko', bet: result.bet, payout: result.payout, multiplier: result.multiplier, meta: `${rows}р • ${risk}`, creditPayout: true, seed: result.serverSeed, hash: result.serverSeedHash, roundRef: result.id });
-    broadcastEvent('plinko:drop', result);
-    return { result, user: u };
+    const { result, commit } = plinkoDropInstant(bet, rows, risk);
+    const user = await commit;
+    return { result, user };
   },
 
   // Blackjack
