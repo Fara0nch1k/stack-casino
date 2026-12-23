@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Gift,
   MessageSquare,
@@ -10,6 +10,30 @@ import {
 import { BrandLogo } from './Icons';
 import { fmtChips, initials } from '../lib/format';
 import type { OnlinePlayer, PublicUser } from '../types';
+
+function AnimatedChips({ value }: { value: number }) {
+  const [shown, setShown] = useState(value);
+  const currentRef = useRef(value);
+  useEffect(() => {
+    const start = currentRef.current;
+    const target = value;
+    if (start === target) return;
+    const startTime = performance.now();
+    const duration = 260;
+    let raf = 0;
+    const step = (now: number) => {
+      const p = Math.min(1, (now - startTime) / duration);
+      const ease = 1 - Math.pow(1 - p, 3);
+      const next = Math.round(start + (target - start) * ease);
+      currentRef.current = next;
+      setShown(next);
+      if (p < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [value]);
+  return <>{fmtChips(shown)}</>;
+}
 
 export function TopBar({
   user,
@@ -39,6 +63,16 @@ export function TopBar({
   onToggleSocial: () => void;
 }) {
   const inTournament = Boolean(user.activeTournamentId);
+  const prevBalRef = useRef(user.balance);
+  const [flash, setFlash] = useState<'win' | 'loss' | null>(null);
+  useEffect(() => {
+    const prev = prevBalRef.current;
+    prevBalRef.current = user.balance;
+    if (user.balance === prev) return;
+    setFlash(user.balance > prev ? 'win' : 'loss');
+    const t = window.setTimeout(() => setFlash(null), 420);
+    return () => window.clearTimeout(t);
+  }, [user.balance]);
   return (
     <header className="topbar">
       <button type="button" className="brand-btn" onClick={onOpenLobby}>
@@ -78,7 +112,7 @@ export function TopBar({
       <div className="topbar-right">
         <button
           type="button"
-          className="wallet-pill"
+          className={`wallet-pill ${flash ? `flash-${flash}` : ''}`}
           style={
             inTournament
               ? { borderColor: 'var(--gold-bright)', background: 'rgba(212,168,83,0.12)' }
@@ -104,7 +138,7 @@ export function TopBar({
               </span>
             )}
             <span className="chip-glyph">◈</span>
-            {fmtChips(user.balance)}
+            <AnimatedChips value={user.balance} />
           </span>
           <span className="wallet-plus">
             <Gift size={13} strokeWidth={2.4} />

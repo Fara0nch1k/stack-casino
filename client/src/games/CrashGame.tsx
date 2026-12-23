@@ -61,6 +61,8 @@ export function CrashGame({
   );
   const lastPhaseRef = useRef<string>('');
   const tipRef = useRef({ x: 60, y: 200 });
+  const shakeRef = useRef(0);
+  const shockRef = useRef<{ x: number; y: number; r: number; life: number } | null>(null);
 
   snapRef.current = snapshot;
   tickRef.current = liveTick;
@@ -100,6 +102,15 @@ export function CrashGame({
       const plotH = Math.max(10, H - padT - padB);
 
       ctx.clearRect(0, 0, W, H);
+      ctx.save();
+      if (shakeRef.current > 0.2) {
+        const sx = (Math.random() - 0.5) * shakeRef.current * 14;
+        const sy = (Math.random() - 0.5) * shakeRef.current * 14;
+        ctx.translate(sx, sy);
+        shakeRef.current *= 0.86;
+      } else {
+        shakeRef.current = 0;
+      }
 
       const snap = snapRef.current;
       const phase = snap?.phase ?? 'waiting';
@@ -107,8 +118,10 @@ export function CrashGame({
       if (phase !== lastPhaseRef.current) {
         if (phase === 'crashed') {
           sound.bust();
+          shakeRef.current = 1;
           const { x, y } = tipRef.current;
-          for (let i = 0; i < 36; i++) {
+          shockRef.current = { x, y, r: 8, life: 1 };
+          for (let i = 0; i < 42; i++) {
             const ang = (Math.PI * 2 * i) / 36 + Math.random() * 0.25;
             const spd = 1.4 + Math.random() * 5.6;
             particlesRef.current.push({
@@ -368,6 +381,35 @@ export function CrashGame({
         }
       }
 
+      // Speed streak lines when multiplier accelerates >= 2x
+      if (phase === 'flying' && mult >= 2) {
+        const intensity = Math.min(1, (mult - 2) / 2.5);
+        ctx.strokeStyle = `rgba(52,211,153,${0.05 + intensity * 0.08})`;
+        ctx.lineWidth = 1;
+        for (let i = 0; i < 6; i++) {
+          const sy = ((i * 67 + nowPerf * 0.06) % H);
+          const sx = W - ((nowPerf * (0.28 + intensity * 0.32) + i * 190) % (W + 140));
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx + 58 + intensity * 44, sy + 18);
+          ctx.stroke();
+        }
+      }
+
+      // Shockwave explosion ring on crash
+      if (shockRef.current && shockRef.current.life > 0) {
+        const sh = shockRef.current;
+        sh.r += 8.5;
+        sh.life -= 0.032;
+        ctx.beginPath();
+        ctx.arc(sh.x, sh.y, sh.r, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(251,113,133,${sh.life * 0.75})`;
+        ctx.lineWidth = 3 * sh.life;
+        ctx.stroke();
+        ctx.fillStyle = `rgba(225,29,72,${sh.life * 0.14})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+
       // Particles on crash
       const ps = particlesRef.current;
       for (let i = ps.length - 1; i >= 0; i--) {
@@ -387,6 +429,7 @@ export function CrashGame({
         ctx.fill();
       }
       ctx.globalAlpha = 1;
+      ctx.restore();
 
       raf = requestAnimationFrame(draw);
     };

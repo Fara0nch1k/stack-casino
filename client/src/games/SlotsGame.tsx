@@ -22,6 +22,8 @@ const PAYLINES: number[][] = [
 ];
 
 const LINE_COLORS = ['#E9C472', '#34D399', '#60A5FA', '#FB7185', '#C084FC'];
+const STRIP_SYMS: SlotSymbol[] = ['cherry', 'seven', 'bell', 'diamond', 'bar', 'crown', 'spade'];
+const STRIP_LOOP: SlotSymbol[] = [...STRIP_SYMS, ...STRIP_SYMS];
 
 const INITIAL_GRID: SlotSymbol[][] = [
   ['cherry', 'seven', 'bar'],
@@ -55,6 +57,7 @@ export function SlotsGame({
   const [bet, setBet] = useState(100);
   const [grid, setGrid] = useState<SlotSymbol[][]>(INITIAL_GRID);
   const [spinningReels, setSpinningReels] = useState<boolean[]>([false, false, false, false, false]);
+  const [landedReels, setLandedReels] = useState<boolean[]>([false, false, false, false, false]);
   const [lastResult, setLastResult] = useState<SlotSpinResult | null>(null);
   const [turbo, setTurbo] = useState(false);
   const [showTable, setShowTable] = useState(false);
@@ -87,6 +90,7 @@ export function SlotsGame({
     if (busy || bet < 10 || bet > user.balance) return;
     setBusy(true);
     setLastResult(null);
+    setLandedReels([false, false, false, false, false]);
     setSpinningReels([true, true, true, true, true]);
     sound.chip();
     if (isSupabaseMode) {
@@ -110,6 +114,11 @@ export function SlotsGame({
           setSpinningReels((prev) => {
             const next = [...prev];
             next[reel] = false;
+            return next;
+          });
+          setLandedReels((prev) => {
+            const next = [...prev];
+            next[reel] = true;
             return next;
           });
           sound.tick();
@@ -219,16 +228,34 @@ export function SlotsGame({
         </div>
 
         <div className="game-stage" style={{ padding: 20, background: 'radial-gradient(ellipse 80% 70% at 50% 45%, #201a11, #0c0f15 74%)' }}>
-          <div className="slot-frame" style={{ borderColor: 'rgba(212,168,83,0.34)' }}>
+          <div
+            className={`slot-frame ${lastResult && !spinningReels.some(Boolean) && lastResult.payout > 0 ? 'win-glow' : ''}`}
+            style={{ borderColor: 'rgba(212,168,83,0.34)' }}
+          >
             <div className="slot-reels">
               {grid.map((col, rIdx) => (
-                <div key={rIdx} className="slot-col">
+                <div key={rIdx} className={`slot-col ${landedReels[rIdx] && !spinningReels[rIdx] ? 'landed' : ''}`}>
+                  {spinningReels[rIdx] && (
+                    <div className="slot-strip-overlay" aria-hidden="true">
+                      <div
+                        className="slot-strip-track"
+                        style={{ animationDuration: `${turbo ? 0.16 : 0.24}s`, animationDelay: `-${rIdx * 0.05}s` }}
+                      >
+                        {STRIP_LOOP.map((s, si) => (
+                          <div key={si} className="slot-cell" style={{ width: '100%', flexShrink: 0, border: 'none', background: 'transparent' }}>
+                            <SlotSymbolSvg symbol={s} size={52} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {col.map((sym, rowIdx) => {
                     const isWin = winCellSet.has(`${rIdx}:${rowIdx}`);
                     return (
                       <div
                         key={rowIdx}
-                        className={`slot-cell ${spinningReels[rIdx] ? 'spinning' : ''} ${isWin ? 'win' : ''}`}
+                        className={`slot-cell ${isWin ? 'win' : ''}`}
+                        style={{ visibility: spinningReels[rIdx] ? 'hidden' : 'visible' }}
                       >
                         <SlotSymbolSvg symbol={sym} size={56} />
                       </div>

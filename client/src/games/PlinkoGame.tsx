@@ -42,6 +42,33 @@ interface ActiveBall {
   stepMs: number;
 }
 
+interface FloatPopup {
+  x: number;
+  y: number;
+  text: string;
+  col: string;
+  life: number;
+}
+
+interface Spark {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  col: string;
+  life: number;
+  size: number;
+}
+
+interface RippleRing {
+  x: number;
+  y: number;
+  r: number;
+  maxR: number;
+  col: string;
+  life: number;
+}
+
 export function PlinkoGame({
   user,
   onUserUpdate,
@@ -62,6 +89,9 @@ export function PlinkoGame({
   const ballsRef = useRef<ActiveBall[]>([]);
   const pegGlowRef = useRef<Map<string, number>>(new Map());
   const bucketBounceRef = useRef<Map<number, number>>(new Map());
+  const popupsRef = useRef<FloatPopup[]>([]);
+  const sparksRef = useRef<Spark[]>([]);
+  const ringsRef = useRef<RippleRing[]>([]);
   const rowsRef = useRef<PlinkoRows>(rows);
   const riskRef = useRef<PlinkoRisk>(risk);
   const userRef = useRef(user);
@@ -148,7 +178,15 @@ export function PlinkoGame({
         return { x, y };
       };
 
-      // Draw pegs + hit glow
+      // Subtle ambient pyramid aura
+      const aura = ctx.createRadialGradient(W / 2, H * 0.45, 20, W / 2, H * 0.5, Math.min(W, H) * 0.55);
+      aura.addColorStop(0, 'rgba(212,168,83,0.06)');
+      aura.addColorStop(0.55, 'rgba(16,185,129,0.035)');
+      aura.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, W, H);
+
+      // Draw pegs + crisp golden ripple glow
       for (let r = 0; r < R; r++) {
         const count = r + 3;
         for (let c = 0; c < count; c++) {
@@ -157,14 +195,19 @@ export function PlinkoGame({
           const glow = pegGlowRef.current.get(key) ?? 0;
           if (glow > 0.02) {
             ctx.beginPath();
-            ctx.arc(x, y, pegRadius + glow * 8, 0, Math.PI * 2);
-            ctx.fillStyle = `rgba(233,196,114,${glow * 0.32})`;
+            ctx.arc(x, y, pegRadius + glow * 8.5, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(233,196,114,${glow * 0.28})`;
             ctx.fill();
-            pegGlowRef.current.set(key, glow * 0.9);
+            ctx.beginPath();
+            ctx.arc(x, y, pegRadius + (1 - glow) * 14, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(248,230,181,${glow * 0.55})`;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            pegGlowRef.current.set(key, glow * 0.88);
           }
           ctx.beginPath();
           ctx.arc(x, y, pegRadius, 0, Math.PI * 2);
-          ctx.fillStyle = glow > 0.15 ? '#F8E6B5' : 'rgba(226,232,240,0.48)';
+          ctx.fillStyle = glow > 0.15 ? '#FFF3C4' : 'rgba(226,232,240,0.52)';
           ctx.fill();
         }
       }
@@ -213,11 +256,40 @@ export function PlinkoGame({
         const progress = elapsed / b.stepMs;
 
         if (elapsed >= totalMs + 140) {
-          // Ball landed
+          // Ball landed — spawn crisp Canvas sparks, shockwave ring & floating payout number
+          const landX = W / 2 + (b.result.bucket - (bucketCount - 1) / 2) * spacingX;
+          const landY = bucketY + 6;
+          const m = b.result.multiplier;
+          const fxCol = m >= 20 ? '#FB7185' : m >= 5 ? '#F5C663' : m >= 1.5 ? '#34D399' : '#E9C472';
           bucketBounceRef.current.set(b.result.bucket, 1);
+
           if (b.isMine) {
-            if (b.result.multiplier >= 5) sound.bigWin();
-            else if (b.result.multiplier >= 1) sound.win();
+            popupsRef.current.push({
+              x: landX,
+              y: landY - 8,
+              text: m >= 1 ? `+${fmtChips(b.result.payout)}` : `${m}×`,
+              col: m >= 5 ? '#FDE68A' : m >= 1 ? '#6EE7B7' : '#94A3B8',
+              life: 1,
+            });
+            const sparkCount = m >= 20 ? 22 : m >= 5 ? 14 : m >= 1.5 ? 8 : 0;
+            if (sparkCount > 0) {
+              ringsRef.current.push({ x: landX, y: landY + 8, r: 6, maxR: m >= 20 ? 64 : 42, col: fxCol, life: 1 });
+              for (let s = 0; s < sparkCount; s++) {
+                const ang = -Math.PI + Math.random() * Math.PI;
+                const spd = 1.6 + Math.random() * (m >= 20 ? 4.8 : 3.2);
+                sparksRef.current.push({
+                  x: landX,
+                  y: landY + 4,
+                  vx: Math.cos(ang) * spd,
+                  vy: Math.sin(ang) * spd - 0.8,
+                  col: s % 2 === 0 ? '#FFFBEB' : fxCol,
+                  life: 1,
+                  size: 1.8 + Math.random() * 2.4,
+                });
+              }
+            }
+            if (m >= 5) sound.bigWin();
+            else if (m >= 1) sound.win();
             else sound.chip();
 
             if (isSupabaseMode) {
@@ -306,6 +378,54 @@ export function PlinkoGame({
         ctx.stroke();
         ctx.restore();
       }
+
+      // Shockwave rings
+      for (let i = ringsRef.current.length - 1; i >= 0; i--) {
+        const rg = ringsRef.current[i];
+        rg.r += (rg.maxR - rg.r) * 0.14;
+        rg.life -= 0.036;
+        if (rg.life <= 0) { ringsRef.current.splice(i, 1); continue; }
+        ctx.beginPath();
+        ctx.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2);
+        ctx.strokeStyle = rg.col;
+        ctx.globalAlpha = rg.life * 0.72;
+        ctx.lineWidth = 2.2 * rg.life;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // Landing sparks
+      for (let i = sparksRef.current.length - 1; i >= 0; i--) {
+        const sp = sparksRef.current[i];
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.vy += 0.11;
+        sp.life -= 0.028;
+        if (sp.life <= 0) { sparksRef.current.splice(i, 1); continue; }
+        ctx.globalAlpha = sp.life;
+        ctx.fillStyle = sp.col;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.size * sp.life, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Floating payout popups
+      ctx.font = '800 11.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = popupsRef.current.length - 1; i >= 0; i--) {
+        const pop = popupsRef.current[i];
+        pop.y -= 0.9;
+        pop.life -= 0.022;
+        if (pop.life <= 0) { popupsRef.current.splice(i, 1); continue; }
+        ctx.globalAlpha = Math.min(1, pop.life * 1.4);
+        ctx.fillStyle = 'rgba(11,14,19,0.72)';
+        ctx.fillText(pop.text, pop.x + 1, pop.y + 1);
+        ctx.fillStyle = pop.col;
+        ctx.fillText(pop.text, pop.x, pop.y);
+      }
+      ctx.globalAlpha = 1;
 
       raf = requestAnimationFrame(draw);
     };

@@ -195,7 +195,10 @@ export function CasesGame({
 
       {/* Opener Strip */}
       <div className="panel" style={{ padding: 18 }}>
-        <div className="case-viewport" ref={viewportRef}>
+        <div
+          className={`case-viewport ${lastResult && !opening && lastResult.winner.rarity !== 'common' ? `reveal-${lastResult.winner.rarity}` : ''}`}
+          ref={viewportRef}
+        >
           <div className="case-needle" />
           <div
             className="case-strip"

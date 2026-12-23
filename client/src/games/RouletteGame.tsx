@@ -282,6 +282,26 @@ export function RouletteGame({
       ctx.fillStyle = '#E9C472';
       ctx.fill();
 
+      // Subtle glossy dome highlight over roulette bowl
+      const dome = ctx.createRadialGradient(cx - 32, cy - 36, 8, cx, cy, R);
+      dome.addColorStop(0, 'rgba(255,255,255,0.09)');
+      dome.addColorStop(0.55, 'rgba(255,255,255,0.015)');
+      dome.addColorStop(1, 'rgba(0,0,0,0.22)');
+      ctx.beginPath();
+      ctx.arc(cx, cy, R - 2, 0, Math.PI * 2);
+      ctx.fillStyle = dome;
+      ctx.fill();
+
+      // Pulsing golden halo on winning result
+      if (snap?.phase === 'result') {
+        const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.01);
+        ctx.beginPath();
+        ctx.arc(cx, cy, R + 4 + pulse * 3, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(233,196,114,${0.32 + pulse * 0.45})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
       raf = requestAnimationFrame(draw);
     };
 
@@ -319,7 +339,7 @@ export function RouletteGame({
     const z = zoneTotals(type, value);
     if (!z) return null;
     return (
-      <span className="chip-badge" style={{ background: z.color }}>
+      <span key={`${z.total}-${z.count}`} className="chip-badge" style={{ background: z.color }}>
         {fmtCompact(z.total)}
       </span>
     );

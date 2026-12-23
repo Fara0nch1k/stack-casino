@@ -37,6 +37,7 @@ export function TowerGame({
   const [diff, setDiff] = useState<TowerDifficulty>('medium');
   const [state, setState] = useState<TowerState | null>(initialState);
   const [busy, setBusy] = useState(false);
+  const [shake, setShake] = useState(false);
 
   useEffect(() => {
     if (!initialState) api.towerState().then(setState).catch(() => {});
@@ -71,6 +72,8 @@ export function TowerGame({
       if (r.user) onUserUpdate(r.user);
       if (r.hitTrap) {
         sound.bust();
+        setShake(true);
+        window.setTimeout(() => setShake(false), 320);
         onNotify('Плита обрушилась', 'error');
       } else if (r.state.status === 'won') {
         sound.bigWin();
@@ -204,7 +207,7 @@ export function TowerGame({
             background: 'radial-gradient(ellipse 75% 85% at 50% 100%, rgba(16,185,129,0.09), #0e1219 65%)',
           }}
         >
-          <div className="tower-board">
+          <div className={`tower-board ${shake ? 'board-shake' : ''}`}>
             {Array.from({ length: cfg.rows }).map((_, rIdx) => {
               const isCurrent = active && state?.currentRow === rIdx;
               const isCleared = Boolean(state && rIdx < state.picks.length && (state.status !== 'lost' || rIdx < state.picks.length - 1));

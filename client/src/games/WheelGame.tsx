@@ -69,13 +69,16 @@ export function WheelGame({
     startAngle: 0,
     targetAngle: 0,
     startTime: 0,
-    duration: 3300,
+    duration: 2350,
     active: false,
     lastPegIdx: -1,
     flapperKick: 0,
     mults: previewMultipliers(20, 'medium'),
     resultLabel: '',
+    winIndex: -1,
+    winGlow: 0,
   });
+  const sparksRef = useRef<Array<{ x: number; y: number; vx: number; vy: number; life: number; col: string }>>([]);
 
   useEffect(() => {
     if (!spinning) {
@@ -166,8 +169,12 @@ export function WheelGame({
         ctx.closePath();
         ctx.fillStyle = segColor(m);
         ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-        ctx.lineWidth = count >= 30 ? 0.8 : 1.4;
+        if (!st.active && st.winIndex === i && st.winGlow > 0.05) {
+          ctx.fillStyle = `rgba(255,245,200,${st.winGlow * 0.28})`;
+          ctx.fill();
+        }
+        ctx.strokeStyle = !st.active && st.winIndex === i && st.winGlow > 0.05 ? '#FDE68A' : 'rgba(255,255,255,0.14)';
+        ctx.lineWidth = !st.active && st.winIndex === i && st.winGlow > 0.05 ? 2.2 : count >= 30 ? 0.8 : 1.4;
         ctx.stroke();
 
         // Outer metallic peg dot on each divider
@@ -243,6 +250,22 @@ export function WheelGame({
       ctx.fill();
       ctx.restore();
 
+      st.winGlow *= 0.985;
+      for (let i = sparksRef.current.length - 1; i >= 0; i--) {
+        const sp = sparksRef.current[i];
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.vy += 0.1;
+        sp.life -= 0.025;
+        if (sp.life <= 0) { sparksRef.current.splice(i, 1); continue; }
+        ctx.globalAlpha = sp.life;
+        ctx.fillStyle = sp.col;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 2.6 * sp.life, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
       raf = requestAnimationFrame(draw);
     };
     raf = requestAnimationFrame(draw);
@@ -253,6 +276,8 @@ export function WheelGame({
     if (spinning || bet < 10 || bet > user.balance) return;
     setSpinning(true);
     stateRef.current.resultLabel = '';
+    stateRef.current.winIndex = -1;
+    stateRef.current.winGlow = 0;
     sound.chip();
     if (isSupabaseMode) {
       onUserUpdate({ ...user, balance: Math.max(0, user.balance - bet) });
@@ -280,6 +305,23 @@ export function WheelGame({
         setLastResult(r.result);
         setHistory((prev) => [r.result, ...prev].slice(0, 12));
         st.resultLabel = `${r.result.multiplier.toFixed(2)}×`;
+        st.winIndex = r.result.index;
+        st.winGlow = r.result.multiplier > 0 ? 1 : 0.35;
+        if (r.result.multiplier > 0) {
+          const count = r.result.multiplier >= 4 ? 22 : 12;
+          for (let i = 0; i < count; i++) {
+            const ang = (Math.PI * 2 * i) / count;
+            const spd = 1.4 + Math.random() * 3.4;
+            sparksRef.current.push({
+              x: 178,
+              y: 34,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              life: 1,
+              col: i % 2 === 0 ? '#FEF3C7' : r.result.multiplier >= 4 ? '#E9C472' : '#34D399',
+            });
+          }
+        }
         setSpinning(false);
         if (r.result.multiplier >= 4) {
           sound.bigWin();

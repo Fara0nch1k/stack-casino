@@ -26,6 +26,7 @@ export function MinesGame({
   const [minesCount, setMinesCount] = useState(3);
   const [state, setState] = useState<MinesState | null>(initialState);
   const [busy, setBusy] = useState(false);
+  const [shake, setShake] = useState(false);
 
   useEffect(() => {
     if (!initialState) {
@@ -60,6 +61,8 @@ export function MinesGame({
       if (r.user) onUserUpdate(r.user);
       if (r.hitMine) {
         sound.bust();
+        setShake(true);
+        window.setTimeout(() => setShake(false), 320);
         onNotify('Попали на мину', 'error');
       } else if (r.state.status === 'won') {
         sound.bigWin();
@@ -190,7 +193,7 @@ export function MinesGame({
         </div>
 
         <div className="game-stage" style={{ padding: '26px 18px', background: 'radial-gradient(circle at 50% 45%, #161d29, #0e1219)' }}>
-          <div className="mines-grid">
+          <div className={`mines-grid ${shake ? 'board-shake' : ''}`}>
             {Array.from({ length: 25 }).map((_, idx) => {
               const isRevealed = state?.revealed.includes(idx) ?? false;
               const isMine = state?.minePositions?.includes(idx) ?? false;

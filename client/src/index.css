@@ -1873,6 +1873,230 @@ textarea {
   animation: floatWin 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Enhanced 3D Card Deal, Mines/Tower Bursts, Slots Strip Scroll, Cases Glow, Balance Roll */
+@keyframes cardDeal3d {
+  0% {
+    transform: perspective(700px) translateY(-28px) translateX(-10px) rotateY(-62deg) rotateZ(-5deg) scale(0.9);
+    opacity: 0;
+  }
+  55% {
+    transform: perspective(700px) translateY(2px) translateX(0) rotateY(8deg) rotateZ(0.5deg) scale(1.02);
+    opacity: 1;
+  }
+  100% {
+    transform: perspective(700px) translateY(0) translateX(0) rotateY(0deg) rotateZ(0deg) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes tileFlipGem {
+  0% {
+    transform: perspective(500px) rotateY(90deg) scale(0.82);
+    opacity: 0.45;
+  }
+  65% {
+    transform: perspective(500px) rotateY(-10deg) scale(1.07);
+    opacity: 1;
+  }
+  100% {
+    transform: perspective(500px) rotateY(0deg) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes ringBurstEmerald {
+  0% { transform: scale(0.6); opacity: 0.9; }
+  100% { transform: scale(1.48); opacity: 0; }
+}
+
+@keyframes ringBurstDanger {
+  0% { transform: scale(0.65); opacity: 0.95; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+@keyframes boardShake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  18% { transform: translate3d(-5px, 2px, 0); }
+  36% { transform: translate3d(5px, -2px, 0); }
+  54% { transform: translate3d(-3px, -1px, 0); }
+  72% { transform: translate3d(3px, 1px, 0); }
+}
+
+.board-shake {
+  animation: boardShake 0.3s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+
+.mine-tile,
+.tower-tile,
+.keno-tile {
+  position: relative;
+  overflow: visible;
+}
+
+.mine-tile.gem::after,
+.tower-tile.safe::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid rgba(52, 211, 153, 0.85);
+  pointer-events: none;
+  animation: ringBurstEmerald 0.48s ease-out forwards;
+}
+
+.mine-tile.bomb::after,
+.tower-tile.trap::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid rgba(251, 113, 133, 0.92);
+  pointer-events: none;
+  animation: ringBurstDanger 0.46s ease-out forwards;
+}
+
+.keno-tile.hit::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid rgba(248, 230, 181, 0.9);
+  pointer-events: none;
+  animation: ringBurstEmerald 0.52s ease-out forwards;
+}
+
+.mine-tile.gem,
+.tower-tile.safe {
+  animation: tileFlipGem 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.playing-card {
+  animation: cardDeal3d 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  transform-style: preserve-3d;
+  overflow: hidden;
+}
+
+.playing-card:not(.back)::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(125deg, transparent 22%, rgba(255, 255, 255, 0.52) 45%, transparent 66%);
+  transform: translateX(-115%);
+  animation: cardGlint 0.55s ease-out 0.14s forwards;
+  pointer-events: none;
+}
+
+@keyframes cardGlint {
+  to { transform: translateX(115%); }
+}
+
+/* True vertical reel strip scroll for Slots 5x3 */
+.slot-col {
+  position: relative;
+}
+.slot-strip-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: inherit;
+  z-index: 3;
+  background: linear-gradient(180deg, #0b0e15 0%, rgba(16, 21, 30, 0.86) 14%, rgba(16, 21, 30, 0.86) 86%, #0b0e15 100%);
+}
+.slot-strip-track {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  filter: blur(1.4px);
+  will-change: transform;
+  animation: reelScrollDown 0.24s linear infinite;
+}
+@keyframes reelScrollDown {
+  0% { transform: translateY(-50%); }
+  100% { transform: translateY(0%); }
+}
+@keyframes reelSnap {
+  0% { transform: translateY(-10px) scale(0.98); }
+  55% { transform: translateY(4px) scale(1.015); }
+  100% { transform: translateY(0) scale(1); }
+}
+.slot-col.landed .slot-cell {
+  animation: reelSnap 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slot-frame.win-glow {
+  border-color: rgba(233, 196, 114, 0.78) !important;
+  box-shadow:
+    inset 0 6px 24px rgba(0, 0, 0, 0.65),
+    0 0 34px rgba(212, 168, 83, 0.28),
+    0 0 0 1px rgba(233, 196, 114, 0.35);
+  transition: box-shadow 0.25s ease, border-color 0.25s ease;
+}
+@keyframes winCellPulse {
+  0%, 100% { box-shadow: inset 0 0 18px rgba(212, 168, 83, 0.25), 0 0 0 0 rgba(233, 196, 114, 0.38); }
+  50% { box-shadow: inset 0 0 26px rgba(233, 196, 114, 0.42), 0 0 14px 2px rgba(233, 196, 114, 0.32); }
+}
+.slot-cell.win {
+  animation: winCellPulse 1.1s ease-in-out infinite;
+}
+
+/* Cases rarity flash & shimmer */
+@keyframes rarityFlash {
+  0% { opacity: 0.72; }
+  100% { opacity: 0.16; }
+}
+.case-viewport.reveal-uncommon { border-color: rgba(56, 189, 248, 0.7); box-shadow: inset 0 0 38px rgba(56, 189, 248, 0.28), 0 0 22px rgba(56, 189, 248, 0.22); }
+.case-viewport.reveal-rare { border-color: rgba(16, 185, 129, 0.75); box-shadow: inset 0 0 42px rgba(16, 185, 129, 0.32), 0 0 26px rgba(16, 185, 129, 0.25); }
+.case-viewport.reveal-epic { border-color: rgba(192, 132, 252, 0.8); box-shadow: inset 0 0 48px rgba(192, 132, 252, 0.36), 0 0 32px rgba(192, 132, 252, 0.3); }
+.case-viewport.reveal-legendary { border-color: rgba(245, 198, 99, 0.92); box-shadow: inset 0 0 58px rgba(245, 198, 99, 0.42), 0 0 40px rgba(245, 198, 99, 0.38); }
+.case-item-card.rarity-legendary::before,
+.case-item-card.rarity-epic::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(120deg, transparent 25%, rgba(255, 255, 255, 0.16) 50%, transparent 75%);
+  transform: translateX(-110%);
+  animation: cardGlint 2.6s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* Roulette chip pop & winning cell pulse */
+@keyframes chipDropPop {
+  0% { transform: scale(0.5) translateY(-6px); opacity: 0.4; }
+  70% { transform: scale(1.12) translateY(0); opacity: 1; }
+  100% { transform: scale(1) translateY(0); opacity: 1; }
+}
+.chip-badge {
+  animation: chipDropPop 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes winnerCellGlow {
+  0%, 100% { box-shadow: 0 0 14px rgba(233, 196, 114, 0.58); }
+  50% { box-shadow: 0 0 26px rgba(248, 230, 181, 0.92), inset 0 0 10px rgba(248, 230, 181, 0.35); }
+}
+.rlt-cell.winner {
+  animation: winnerCellGlow 0.95s ease-in-out infinite;
+}
+
+/* Dice marker crisp pop */
+@keyframes dicePop {
+  0% { transform: translateX(-50%) scale(0.75); }
+  65% { transform: translateX(-50%) scale(1.12); }
+  100% { transform: translateX(-50%) scale(1); }
+}
+.dice-marker {
+  animation: dicePop 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Wallet pill gain/loss flash */
+.wallet-pill.flash-win {
+  border-color: rgba(52, 211, 153, 0.72);
+  box-shadow: 0 0 18px rgba(16, 185, 129, 0.28);
+}
+.wallet-pill.flash-loss {
+  border-color: rgba(251, 113, 133, 0.45);
+}
+
 @media (max-width: 920px) {
   .keno-grid {
     gap: 5px;

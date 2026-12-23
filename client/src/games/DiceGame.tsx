@@ -121,6 +121,7 @@ export function DiceGame({
             <div className="dice-track" style={{ background: trackBg }}>
               {lastResult && (
                 <div
+                  key={lastResult.id}
                   className={`dice-marker ${lastResult.won ? 'won' : 'lost'}`}
                   style={{ left: `${Math.min(97, Math.max(3, lastResult.roll))}%` }}
                 >
