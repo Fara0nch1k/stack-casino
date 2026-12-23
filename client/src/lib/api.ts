@@ -74,7 +74,44 @@ export function setToken(token: string | null): void {
 }
 
 export function getTelegramInitData(): string {
-  return window.Telegram?.WebApp?.initData ?? '';
+  const fromWa = window.Telegram?.WebApp?.initData;
+  if (fromWa && fromWa.length > 0) return fromWa;
+  try {
+    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
+    const hp = new URLSearchParams(hash);
+    const fromHash = hp.get('tgWebAppData');
+    if (fromHash) return fromHash;
+    const sp = new URLSearchParams(window.location.search);
+    const fromSearch = sp.get('tgWebAppData');
+    if (fromSearch) return fromSearch;
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function getTelegramUserUnsafe(): {
+  id: number;
+  first_name?: string;
+  last_name?: string;
+  username?: string;
+} | null {
+  const direct = window.Telegram?.WebApp?.initDataUnsafe?.user;
+  if (direct?.id) return direct;
+  try {
+    const raw = getTelegramInitData();
+    if (raw) {
+      const p = new URLSearchParams(raw);
+      const uStr = p.get('user');
+      if (uStr) {
+        const parsed = JSON.parse(uStr) as { id?: number; first_name?: string; last_name?: string; username?: string };
+        if (parsed?.id) return { id: parsed.id, first_name: parsed.first_name, last_name: parsed.last_name, username: parsed.username };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 async function req<T>(path: string, options: RequestInit = {}): Promise<T> {
